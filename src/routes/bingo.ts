@@ -3,6 +3,7 @@ import type { User } from "@prisma/client";
 import { db } from "../db";
 import { applyLedger, InsufficientFundsError } from "../lib/wallet";
 import { withUser } from "./auth";
+import { REQUEST_ID } from "./buy";
 import { suertudoSet } from "../lib/suertudo";
 import { publishSold, roomSize } from "../lib/liveRaffles";
 import { bustRafflesCache } from "../lib/rafflesCache";
@@ -102,6 +103,8 @@ export const bingo = new Elysia({ name: "bingo" })
         const result = await db.$transaction(async (tx) => {
           const raffle = await lockRaffle(tx, { slug: params.slug });
           if (!raffle || raffle.kind !== "BINGO") throw new Error("raffle_not_found");
+          const done = body.requestId ? await tx.order.findUnique({ where: { userId_requestId: { userId: user.id, requestId: body.requestId } }, include: { bingoCards: { select: { seq: true } } } }) : null;
+          if (done) return { repeated: true as const, orderId: done.id, seqs: done.bingoCards.map((x) => x.seq).sort((a, b) => a - b) };
           if (raffle.blocked) throw new Error("raffle_blocked");
           if (raffle.status !== "OPEN" || (raffle.closesAt && raffle.closesAt.getTime() <= Date.now())) throw new Error("raffle_not_open");
 
@@ -116,7 +119,7 @@ export const bingo = new Elysia({ name: "bingo" })
 
           const cost = raffle.ticketPrice * quantity;
           const bonus = raffle.ticketPrice > 0 ? quantity : 0;
-          const order = await tx.order.create({ data: { raffleId: raffle.id, userId: user.id, quantity, costLingotes: cost, bonusLingotes: bonus } });
+          const order = await tx.order.create({ data: { raffleId: raffle.id, userId: user.id, quantity, costLingotes: cost, bonusLingotes: bonus, requestId: body.requestId } });
           if (cost > 0) {
             await applyLedger(tx, {
               userId: user.id, amount: -cost, type: "TICKET_SPEND", refType: "order", refId: order.id,
@@ -134,9 +137,10 @@ export const bingo = new Elysia({ name: "bingo" })
             await applyLedger(tx, { userId: user.id, amount: bonus, type: "TICKET_BONUS", refType: "order", refId: order.id, memo: `Bono +${bonus} por compra` });
             await payReferral(tx, user.id);
           }
-          return { orderId: order.id, title: raffle.title, slug: raffle.slug, closesAt: raffle.closesAt, sold: existing.length + quantity, total: raffle.totalTickets, seqs: rows.map((r) => r.seq) };
+          return { repeated: false as const, orderId: order.id, title: raffle.title, slug: raffle.slug, closesAt: raffle.closesAt, sold: existing.length + quantity, total: raffle.totalTickets, seqs: rows.map((r) => r.seq) };
         });
 
+        if (result.repeated) return { ok: true, orderId: result.orderId, numbers: result.seqs };
         bustBingo(result.slug);
         bustRafflesCache();
         publishSold(result.slug, result.sold, result.total);
@@ -150,7 +154,7 @@ export const bingo = new Elysia({ name: "bingo" })
         return { error: "buy_failed" };
       }
     },
-    { params: t.Object({ slug: t.String() }), body: t.Object({ quantity: t.Integer({ minimum: 1, maximum: 200 }), comment: t.Optional(t.String({ maxLength: 140 })) }) },
+    { params: t.Object({ slug: t.String() }), body: t.Object({ quantity: t.Integer({ minimum: 1, maximum: 200 }), comment: t.Optional(t.String({ maxLength: 140 })), requestId: REQUEST_ID }) },
   )
 
   // --- Live state (public; includes `me` when signed in). Balls come out off a

@@ -28,9 +28,10 @@ export const adminWinners = new Elysia({ name: "admin-winners", prefix: "/admin"
       id: w.id, position: w.position, prizeStatus: w.prizeStatus, claimCode: w.claimCode, notifiedAt: w.notifiedAt, deliveredAt: w.deliveredAt, createdAt: w.createdAt,
       email: w.user?.email ?? null, username: w.user?.username ?? null, revealing: isRevealing(w.raffle),
     });
-    const raffle = (r: any, prizeValue: number) => ({ slug: r.slug, title: r.title, prizeValue, drawnAt: r.drawnAt, legacy: r.legacy });
+    // With several winners the value of a raffle is the whole pot, not each prize.
+    const raffle = (r: any, prizeValue: number, winnersCount = 1) => ({ slug: r.slug, title: r.title, prizeValue, winnersCount, drawnAt: r.drawnAt, legacy: r.legacy });
     return [
-      ...shows.map((w) => ({ ...base(w), kind: "SHOW", number: w.ticket.number, ticketNumber: w.ticket.number, shareUsd: null, name: w.name ?? w.user?.nickname ?? null, raffle: raffle(w.raffle, w.raffle.prizeValue) })),
+      ...shows.map((w) => ({ ...base(w), kind: "SHOW", number: w.ticket.number, ticketNumber: w.ticket.number, shareUsd: null, name: w.name ?? w.user?.nickname ?? null, raffle: raffle(w.raffle, w.raffle.prizeValue, w.raffle.winnersCount) })),
       ...bingos.map((w) => ({ ...base(w), kind: "BINGO", number: w.card.seq, ticketNumber: null, shareUsd: w.shareUsd, name: w.user?.nickname ?? null, raffle: raffle(w.raffle, w.shareUsd) })),
     ].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   })

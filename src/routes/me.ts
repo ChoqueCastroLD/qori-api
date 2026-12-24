@@ -25,6 +25,9 @@ function requireUser(user: User | null, set: any): user is User {
  * every visitor's browser call a server of the user's choosing. */
 function allowedAvatar(url: string): boolean {
   if (url === "") return true;
+  // Every viewer's browser will ask for this address: exactly as written, with
+  // no ".." that could make it end somewhere else.
+  if (!URL.canParse(url) || new URL(url).href !== url || !/^https:\/\/[\w.-]+(?:\/[\w=-][\w.=-]*)+$/.test(url)) return false;
   const base = publicBase();
   return (!!base && url.startsWith(`${base}/avatars/`)) || /^https:\/\/lh\d\.googleusercontent\.com\//.test(url);
 }

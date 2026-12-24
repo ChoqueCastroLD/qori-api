@@ -398,11 +398,13 @@ model Order {
   costLingotes  Int // total lingotes spent
   bonusLingotes Int @default(0) // +1 per ticket credited back
   status        OrderStatus @default(CONFIRMED)
+  requestId     String? // set by the browser: repeating a purchase whose reply got lost returns this order
   createdAt     DateTime    @default(now())
 
   tickets     Ticket[]
   bingoCards  BingoCard[]
 
+  @@unique([userId, requestId])
   @@index([raffleId, status])
   @@index([userId])
 }

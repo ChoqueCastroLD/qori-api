@@ -109,6 +109,12 @@ ON CONFLICT ("raffleId", "kind") DO NOTHING;
 UPDATE "Raffle" SET "fairVersion" = 2, "entropySource" = 'drand: la primera ronda publicada después de cerrar la lista de participantes'
 WHERE "status" IN ('DRAFT', 'OPEN') AND NOT "legacy";
 
--- DropIndex. Last on purpose: it waits for whoever is buying at that moment, and
--- by now nothing they could be waiting for in turn is left to do.
+-- "Order" goes last on purpose: it waits for whoever is buying at that moment,
+-- and by now nothing they could be waiting for in turn is left to do.
+ALTER TABLE "Order" ADD COLUMN     "requestId" TEXT;
+
+-- CreateIndex
+CREATE UNIQUE INDEX "Order_userId_requestId_key" ON "Order"("userId", "requestId");
+
+-- DropIndex
 DROP INDEX "Order_raffleId_idx";

@@ -93,13 +93,17 @@ export const adminUsers = new Elysia({ name: "admin-users", prefix: "/admin" })
     const res = await db.$transaction(async (tx) => {
       // Lock the row first: the difference must be against the current balance.
       const [row] = await tx.$queryRaw<{ balance: number }[]>`SELECT "balance" FROM "User" WHERE "id" = ${u.id} FOR UPDATE`;
+      // The panel says what it was looking at: if the person bought or recharged
+      // since, setting an absolute amount would take that away from them.
+      if (body.expected !== undefined && body.expected !== row.balance) return { error: "balance_changed" as const, balance: row.balance };
       const delta = body.lingotes - row.balance;
       if (delta !== 0) await applyLedger(tx, { userId: u.id, amount: delta, type: "ADJUSTMENT", refType: "admin_set_balance", memo: body.note?.trim() || `Ajuste manual de saldo a ${body.lingotes}` });
       return { before: row.balance, after: body.lingotes };
     });
+    if ("error" in res) { set.status = 409; return res; }
     logAdmin(actor, "user.set_balance", u.email, res);
     return { ok: true, ...res };
-  }, { body: t.Object({ username: t.Optional(t.String()), email: t.Optional(t.String()), lingotes: t.Integer({ minimum: 0, maximum: 10_000_000 }), note: t.Optional(t.String({ maxLength: 140 })) }) })
+  }, { body: t.Object({ username: t.Optional(t.String()), email: t.Optional(t.String()), lingotes: t.Integer({ minimum: 0, maximum: 10_000_000 }), expected: t.Optional(t.Integer()), note: t.Optional(t.String({ maxLength: 140 })) }) })
 
   // Remove a chat message everywhere, live.
   .delete("/chat/:id", async ({ params, set, actor }) => {

@@ -11,6 +11,10 @@ import { pickMany } from "../lib/random";
 import { payReferral } from "../lib/referrals";
 import { cleanText, maskOffensive } from "../lib/chatFilter";
 
+/** Tells one purchase from another. The browser repeats it when it never got
+ * our answer, and then gets the same tickets instead of buying again. */
+export const REQUEST_ID = t.Optional(t.String({ pattern: "^[A-Za-z0-9-]{8,64}$" }));
+
 const KNOWN = ["raffle_not_found", "raffle_not_open", "raffle_blocked", "sold_out", "per_user_limit", "requires_paid_user"];
 
 export const buy = new Elysia({ name: "buy" }).use(withUser).post(
@@ -29,6 +33,8 @@ export const buy = new Elysia({ name: "buy" }).use(withUser).post(
         // the state below is current: no selling into a sealed or cancelled one.
         const raffle = await lockRaffle(tx, { slug: params.slug });
         if (!raffle || raffle.kind !== "SHOW") throw new Error("raffle_not_found");
+        const done = body.requestId ? await tx.order.findUnique({ where: { userId_requestId: { userId: user.id, requestId: body.requestId } }, include: { tickets: { select: { number: true } } } }) : null;
+        if (done) return { repeated: true as const, orderId: done.id, numbers: done.tickets.map((x) => x.number).sort((a, b) => a - b) };
         if (raffle.blocked) throw new Error("raffle_blocked");
         if (raffle.status !== "OPEN" || (raffle.closesAt && raffle.closesAt.getTime() <= Date.now())) throw new Error("raffle_not_open");
 
@@ -41,7 +47,7 @@ export const buy = new Elysia({ name: "buy" }).use(withUser).post(
         // +1 lingote per ticket, ONLY on paid raffles (free entries would mint).
         const cost = raffle.ticketPrice * quantity;
         const bonus = raffle.ticketPrice > 0 ? quantity : 0;
-        const order = await tx.order.create({ data: { raffleId: raffle.id, userId: user.id, quantity, costLingotes: cost, bonusLingotes: bonus } });
+        const order = await tx.order.create({ data: { raffleId: raffle.id, userId: user.id, quantity, costLingotes: cost, bonusLingotes: bonus, requestId: body.requestId } });
         if (cost > 0) {
           await applyLedger(tx, {
             userId: user.id, amount: -cost, type: "TICKET_SPEND", refType: "order", refId: order.id,
@@ -61,9 +67,10 @@ export const buy = new Elysia({ name: "buy" }).use(withUser).post(
           await applyLedger(tx, { userId: user.id, amount: bonus, type: "TICKET_BONUS", refType: "order", refId: order.id, memo: `Bono +${bonus} por compra` });
           await payReferral(tx, user.id);
         }
-        return { orderId: order.id, numbers, title: raffle.title, slug: raffle.slug, closesAt: raffle.closesAt, sold: taken.length + quantity, total: raffle.totalTickets };
+        return { repeated: false as const, orderId: order.id, numbers, title: raffle.title, slug: raffle.slug, closesAt: raffle.closesAt, sold: taken.length + quantity, total: raffle.totalTickets };
       }, { maxWait: 10_000, timeout: 20_000 });
 
+      if (result.repeated) return { ok: true, orderId: result.orderId, numbers: result.numbers };
       bustRafflesCache();
       publishSold(result.slug, result.sold, result.total);
       if (user.email) void sendEmail({ to: user.email, ...purchaseEmail({ title: result.title, numbers: result.numbers, slug: result.slug, kind: "SHOW", closesAt: result.closesAt }) });
@@ -78,6 +85,6 @@ export const buy = new Elysia({ name: "buy" }).use(withUser).post(
   },
   {
     params: t.Object({ slug: t.String() }),
-    body: t.Object({ quantity: t.Integer({ minimum: 1, maximum: 1000 }), comment: t.Optional(t.String({ maxLength: 140 })) }),
+    body: t.Object({ quantity: t.Integer({ minimum: 1, maximum: 1000 }), comment: t.Optional(t.String({ maxLength: 140 })), requestId: REQUEST_ID }),
   },
 );

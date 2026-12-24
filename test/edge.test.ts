@@ -199,4 +199,42 @@ describe.skipIf(!HAS_DB)("edges", () => {
     expect(p.profile.ticketsTotal).toBe(2);
     expect(p.feed.map((f: any) => f.quantity).sort()).toEqual([2, null, null]);
   });
+
+  test("a purchase whose reply got lost isn't charged again when repeated", async () => {
+    const u = await makeUser({ lingotes: 50 }), r = await makeRaffle({ ticketPrice: 5 }), b = await makeRaffle({ kind: "BINGO", ticketPrice: 5 });
+    for (const [path, count] of [[`/raffles/${r.slug}/buy`, () => db.ticket.count({ where: { raffleId: r.id } })], [`/raffles/${b.slug}/bingo/buy`, () => db.bingoCard.count({ where: { raffleId: b.id } })]] as const) {
+      const requestId = crypto.randomUUID(), before = await balanceOf(u.id);
+      await Bun.sleep(50); mailbox.length = 0;
+      const all = await Promise.all([1, 2, 3].map(() => post(path, { quantity: 2, requestId }, { as: u })));
+      expect(all.map((x) => x.status)).toEqual([200, 200, 200]);
+      expect(new Set(all.map((x) => JSON.stringify(x.body.numbers))).size).toBe(1);
+      expect(all[0].body.numbers.length).toBe(2);
+      expect(await count()).toBe(2);
+      expect(await balanceOf(u.id)).toBe(before - 10 + 2);
+      await Bun.sleep(150);
+      expect(mailbox.length).toBe(1);
+      // Without a key, or with another one, it's another purchase.
+      expect((await post(path, { quantity: 1, requestId: crypto.randomUUID() }, { as: u })).status).toBe(200);
+      expect(await count()).toBe(3);
+    }
+    // Even after the sale closed: they did buy, and deserve to know.
+    const requestId = crypto.randomUUID(), c = await makeRaffle({ ticketPrice: 0 });
+    const first = await post(`/raffles/${c.slug}/buy`, { quantity: 1, requestId }, { as: u });
+    await db.raffle.update({ where: { id: c.id }, data: { status: "CLOSED" } });
+    expect((await post(`/raffles/${c.slug}/buy`, { quantity: 1, requestId }, { as: u })).body.numbers).toEqual(first.body.numbers);
+    expect(await ledgerIsSound()).toBe(true);
+  });
+
+  test("setting a balance from an old list doesn't take away a recharge", async () => {
+    const admin = await makeUser({ role: "ADMIN" }), u = await makeUser({ lingotes: 10 });
+    await db.user.update({ where: { id: u.id }, data: { balance: 110 } });
+    expect((await post("/admin/set-balance", { email: u.email, lingotes: 20, expected: 10 }, { as: admin })).body).toEqual({ error: "balance_changed", balance: 110 });
+    expect((await post("/admin/set-balance", { email: u.email, lingotes: 120, expected: 110 }, { as: admin })).body).toMatchObject({ before: 110, after: 120 });
+  });
+
+  test("a profile picture can't point anywhere but at a picture", async () => {
+    const u = await makeUser(), set = async (avatarUrl: string) => (await call("PATCH", "/me/profile", { as: u, body: { avatarUrl } })).status;
+    for (const ok of ["https://lh3.googleusercontent.com/a/ACg8ocK_x-1=s96-c", "https://lh3.googleusercontent.com/-XdUIqdMkCWA/AAAAAAAAAAI/AAAAAAAAAAA/4252rscbv5M/photo.jpg"]) expect(await set(ok)).toBe(200);
+    for (const bad of ["https://lh3.googleusercontent.com/../../api/auth/logout", "https://lh3.googleusercontent.com/a/%2e%2e/x", "https://lh3.googleusercontent.com/a?x=1", "https://lh3.googleusercontent.com/a#x", "https://lh3.googleusercontent.com//evil.com/x", "https://lh3.googleusercontent.com/", "https://u:p@lh3.googleusercontent.com/a/b", "javascript:alert(1)"]) expect([bad, await set(bad)]).toEqual([bad, 422]);
+  });
 });
