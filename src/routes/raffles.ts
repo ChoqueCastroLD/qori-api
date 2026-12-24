@@ -70,12 +70,12 @@ const showOf = raffleCache(1000, async (slug) => {
     orderBy: { number: "asc" },
     select: { number: true, comment: true, createdAt: true, ownerId: true, owner: { select: { nickname: true, avatarUrl: true, username: true } } },
   });
-  const pub = publicRaffle(raffle);
+  const pub = publicRaffle(raffle), lucky = await suertudoSet(tickets.map((tk) => tk.ownerId));
   return {
-    raffle: { slug: raffle.slug, title: raffle.title, winnersCount: raffle.winnersCount, ticketPrice: raffle.ticketPrice },
+    raffle: { slug: raffle.slug, title: raffle.title, winnersCount: raffle.winnersCount, ticketPrice: raffle.ticketPrice, prizeValue: raffle.prizeValue, image: raffle.images[0] ?? null },
     show: raffle.show.stages,
     participants: tickets.map((tk) => ({
-      number: tk.number, comment: tk.comment, ownerId: tk.ownerId,
+      number: tk.number, comment: tk.comment, ownerId: tk.ownerId, suertudo: !!tk.ownerId && lucky.has(tk.ownerId),
       nickname: tk.owner?.nickname ?? null, avatarUrl: tk.owner?.avatarUrl ?? null, username: tk.owner?.username ?? null,
       boughtAt: tk.createdAt,
     })),
