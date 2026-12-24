@@ -76,6 +76,17 @@ export type FreezeResult =
   | { ok: true; round: number; drawsAt: Date; count: number }
   | { ok: false; reason: "not_open" | "not_due" | "below_minimum" | "blocked"; count: number; minTickets: number };
 
+/** A cancellation can still cross with somebody buying elsewhere (who also pays
+ * the person who invited them). Postgres then undoes one of the two completely:
+ * do it again from the start. */
+async function again<T>(fn: () => Promise<T>, tries = 3): Promise<T> {
+  try { return await fn(); } catch (e: any) {
+    if (tries <= 1 || !(e?.code === "P2034" || /deadlock detected|40P01/.test(String(e?.message)))) throw e;
+    await new Promise((go) => setTimeout(go, 100 + Math.random() * 300));
+    return again(fn, tries - 1);
+  }
+}
+
 /** Still time to sell. Asked again under the lock: the admin may have moved the
  * date while the scheduler was busy with another raffle. */
 const notDue = (r: Pick<Raffle, "closesAt">) => !r.closesAt || r.closesAt.getTime() > Date.now();
@@ -256,11 +267,14 @@ export async function recoverStuckDraws(olderThanMs = 60_000): Promise<number> {
  * was nothing to cancel. `due`: only if its closing time really passed.
  */
 export async function refundRaffle(raffleId: string, opts: { due?: boolean } = {}): Promise<{ orders: number; lingotes: number } | null> {
-  const res = await db.$transaction(async (tx) => {
+  const res = await again(() => db.$transaction(async (tx) => {
     const raffle = await lockRaffle(tx, { id: raffleId });
     if (!raffle || raffle.status === "CANCELLED" || raffle.status === "DRAWN" || raffle.status === "DRAWING") return null;
     if (opts.due && notDue(raffle)) return null;
     await tx.raffle.update({ where: { id: raffleId }, data: { status: "CANCELLED" } });
+    // All these balances are about to change. Always taken in the same order, two
+    // cancellations with people in common can't end up waiting for each other.
+    await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" IN (SELECT "userId" FROM "Order" WHERE "raffleId" = ${raffleId} AND "status" = 'CONFIRMED') ORDER BY "id" FOR UPDATE`;
     const orders = await tx.order.findMany({ where: { raffleId, status: "CONFIRMED" }, orderBy: { createdAt: "asc" } });
     let lingotes = 0;
     for (const o of orders) {
@@ -282,7 +296,7 @@ export async function refundRaffle(raffleId: string, opts: { due?: boolean } = {
     }
     await tx.order.updateMany({ where: { raffleId, status: "CONFIRMED" }, data: { status: "REFUNDED" } });
     return { orders: orders.length, lingotes };
-  }, LONG_TX);
+  }, LONG_TX));
   if (res) bustRafflesCache();
   return res;
 }

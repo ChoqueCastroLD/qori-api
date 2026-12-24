@@ -12,7 +12,7 @@ const CHAT_GRACE_MS = 5 * 60 * 1000; // the chat stays open 5 min after the reve
 const CHAT_GAP: { max: number; windowMs: number } = { max: 1, windowMs: 1500 };
 
 const CHAT_RAFFLE = {
-  id: true, slug: true, status: true, drawnAt: true, kind: true, legacy: true, updatedAt: true,
+  id: true, slug: true, status: true, drawnAt: true, kind: true, legacy: true, updatedAt: true, ticketPrice: true,
   bingoGame: { select: { endsAt: true } }, show: { select: { startsAt: true, endsAt: true } },
 } as const;
 
@@ -28,6 +28,11 @@ function chatClosesAt(r: ChatRaffle): Date | null {
   return base ? new Date(base.getTime() + CHAT_GRACE_MS) : null;
 }
 
+/** While a paid raffle is on sale nobody is told how many tickets others hold,
+ * only that they have some: a single 0 stands for "yes". */
+const tellNumbers = (r: { status: string; ticketPrice: number }, numbers: number[]): number[] =>
+  r.ticketPrice > 0 && (r.status === "OPEN" || r.status === "CLOSED") && numbers.length ? [0] : numbers;
+
 const PUBLIC_MESSAGE = { id: true, userId: true, nickname: true, avatarUrl: true, text: true, ticketNumbers: true, createdAt: true } as const;
 
 async function history(slug: string, since: Date | null) {
@@ -40,7 +45,7 @@ async function history(slug: string, since: Date | null) {
     select: PUBLIC_MESSAGE,
   });
   const lucky = await suertudoSet(messages.map((m) => m.userId));
-  return { messages: messages.reverse().map((m) => ({ ...m, suertudo: !!m.userId && lucky.has(m.userId) })), closesAt: chatClosesAt(raffle) };
+  return { messages: messages.reverse().map((m) => ({ ...m, ticketNumbers: tellNumbers(raffle, m.ticketNumbers), suertudo: !!m.userId && lucky.has(m.userId) })), closesAt: chatClosesAt(raffle) };
 }
 /** What everybody asks for on the way in. Forgotten on every new message, so
  * nobody comes in without the one that was sent a moment before. */
@@ -93,7 +98,7 @@ export const chat = new Elysia({ name: "chat" })
         },
         select: PUBLIC_MESSAGE,
       });
-      const message = { ...msg, suertudo: await isSuertudo(user.id) };
+      const message = { ...msg, ticketNumbers: tellNumbers(raffle, msg.ticketNumbers), suertudo: await isSuertudo(user.id) };
       forgetChat();
       publishChat(raffle.slug, message);
       return { message };

@@ -54,8 +54,8 @@ El contenedor aplica las migraciones al arrancar y responde en `/api/health` (`d
 
 **Si una migración falla**, la base queda como estaba, pero el contenedor (y el anterior, si se reinicia) se niega a arrancar hasta que se diga qué pasó: `bunx prisma migrate resolve --rolled-back <migración>`, corregir la causa y volver a desplegar.
 
-**Para volver a una versión anterior a diciembre de 2026** la base sirve tal cual, con un cuidado: esa versión no conoce el show número 3. Que no haya sorteos en `CLOSED`, y antes de cambiar:
+**Para volver a una versión anterior a diciembre de 2026** la base sirve tal cual, con un cuidado: esa versión no conoce el show número 3 y sortea con la ronda de la hora de cierre. Que no haya sorteos en `CLOSED`, y antes de cambiar:
 
 ```sql
-UPDATE "Raffle" SET "showVersion" = 2 WHERE "status" IN ('DRAFT', 'OPEN') AND "showVersion" = 3;
+UPDATE "Raffle" SET "showVersion" = LEAST("showVersion", 2), "fairVersion" = NULL WHERE "status" IN ('DRAFT', 'OPEN');
 ```

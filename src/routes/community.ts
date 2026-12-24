@@ -59,8 +59,10 @@ export const community = new Elysia({ name: "community" })
   // Indicative USD exchange rates, plus the visitor's country so prices can be
   // shown in their own currency without asking.
   .get("/fx", async ({ set, headers }) => {
+    const fx = await getRates();
+    if (!fx.updatedAt) { set.status = 503; return { error: "no_rates" }; }
     set.headers["cache-control"] = "private, max-age=3600";
-    return { ...(await getRates()), country: clientCountry(headers) };
+    return { ...fx, country: clientCountry(headers) };
   })
 
   .get("/suertudos/top", ({ set }) => { minuteCache(set); return topSuertudos(); })

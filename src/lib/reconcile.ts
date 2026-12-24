@@ -43,8 +43,9 @@ export async function reconcileTopups(now = Date.now()): Promise<number> {
       if (t.method === "PAYPAL" && t.providerRef) {
         const s = await (now - t.createdAt.getTime() < CHARGE_FOR ? settleOrder : orderState)(t.providerRef);
         if (await creditPaypal(t.providerRef, s)) credited++;
-        // Expired without being paid: nothing left to wait for.
-        else if (s.state === "gone") await db.topUp.updateMany({ where: { id: t.id, status: "PENDING" }, data: { status: "FAILED" } });
+        // Nothing left to wait for: it expired, or a day later it's still not
+        // paid (the page to pay it lasts a few hours). What PayPal holds goes on.
+        else if (s.state === "gone" || (now - t.createdAt.getTime() > DAY && (s.state === "not_approved" || s.state === "error"))) await db.topUp.updateMany({ where: { id: t.id, status: "PENDING" }, data: { status: "FAILED" } });
       } else if (t.method === "MERCADOPAGO") {
         const pay = await searchApprovedPayment(t.id);
         if (pay && (await creditTopupIfPending(t.id, { providerRef: pay.id, memoLabel: "Recarga MercadoPago" }))) credited++;

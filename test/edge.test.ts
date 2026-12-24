@@ -66,7 +66,7 @@ describe.skipIf(!HAS_DB)("edges", () => {
     late.approved = true;
     await reconcileTopups(Date.now() + 5 * DAY);
     expect(late.captured).toBe(false);
-    expect((await db.topUp.findMany({ orderBy: { createdAt: "asc" } })).map((t) => t.status)).toEqual(["FAILED", "PENDING"]);
+    expect((await db.topUp.findMany({ orderBy: { createdAt: "asc" } })).map((t) => t.status)).toEqual(["FAILED", "FAILED"]);
   });
 
   test("PayPal not answering is not the same as not paying", async () => {
@@ -237,4 +237,42 @@ describe.skipIf(!HAS_DB)("edges", () => {
     for (const ok of ["https://lh3.googleusercontent.com/a/ACg8ocK_x-1=s96-c", "https://lh3.googleusercontent.com/-XdUIqdMkCWA/AAAAAAAAAAI/AAAAAAAAAAA/4252rscbv5M/photo.jpg"]) expect(await set(ok)).toBe(200);
     for (const bad of ["https://lh3.googleusercontent.com/../../api/auth/logout", "https://lh3.googleusercontent.com/a/%2e%2e/x", "https://lh3.googleusercontent.com/a?x=1", "https://lh3.googleusercontent.com/a#x", "https://lh3.googleusercontent.com//evil.com/x", "https://lh3.googleusercontent.com/", "https://u:p@lh3.googleusercontent.com/a/b", "javascript:alert(1)"]) expect([bad, await set(bad)]).toEqual([bad, 422]);
   });
+
+  test("the chat doesn't tell how many tickets someone holds either, until the draw", async () => {
+    const u = await makeUser({ lingotes: 50 }), paid = await makeRaffle({ ticketPrice: 5 }), free = await makeRaffle({ ticketPrice: 0 });
+    for (const r of [paid, free]) await post(`/raffles/${r.slug}/buy`, { quantity: 3 }, { as: u });
+    const said = await post(`/raffles/${paid.slug}/chat`, { text: "hola" }, { as: u });
+    expect(said.body.message.ticketNumbers).toEqual([0]);
+    expect((await get(`/raffles/${paid.slug}/chat`)).body.messages[0].ticketNumbers).toEqual([0]);
+    await Bun.sleep(1600);
+    expect((await post(`/raffles/${free.slug}/chat`, { text: "hola" }, { as: u })).body.message.ticketNumbers.length).toBe(3);
+    // During the show the numbers are needed, and they are public by then.
+    await freezeRaffle(paid.id, { manual: true }); await roundHasPassed(paid.id); await executeDraw(paid.id); await Bun.sleep(1100);
+    expect((await get(`/raffles/${paid.slug}/chat`)).body.messages[0].ticketNumbers.length).toBe(3);
+  });
+
+  test("a checkout nobody approved is over the next day; one PayPal holds isn't", async () => {
+    const u = await makeUser();
+    await post("/topups", { amountUsd: 500, method: "PAYPAL" }, { as: u });
+    await post("/topups", { amountUsd: 1000, method: "PAYPAL" }, { as: u });
+    const held = [...paypalOrders][1]; held[1].approved = true; held[1].capture = "PENDING";
+    await get(`/paypal/return?token=${held[0]}`);
+    await reconcileTopups(Date.now() + 2 * 3600_000);
+    expect(await db.topUp.count({ where: { status: "PENDING" } })).toBe(2);
+    await reconcileTopups(Date.now() + 1.5 * DAY);
+    expect((await db.topUp.findMany({ orderBy: { amountUsd: "asc" } })).map((t) => t.status)).toEqual(["FAILED", "PENDING"]);
+    // And if they did pay in the end, it still counts.
+    [...paypalOrders][0][1].approved = true;
+    await get(`/paypal/return?token=${[...paypalOrders][0][0]}`);
+    expect(await balanceOf(u.id)).toBe(50);
+  });
+
+  test("cancelling several raffles with the same people at the same time works for all", async () => {
+    const people = await Promise.all(Array.from({ length: 12 }, () => makeUser({ lingotes: 100 }))), raffles = await Promise.all(Array.from({ length: 4 }, () => makeRaffle({ ticketPrice: 5 })));
+    for (const [i, r] of raffles.entries()) for (const u of i % 2 ? people : [...people].reverse()) await post(`/raffles/${r.slug}/buy`, { quantity: 1 }, { as: u });
+    const res = await Promise.all(raffles.map((r) => refundRaffle(r.id)));
+    expect(res.every((x) => x?.orders === 12 && x.lingotes === 60)).toBe(true);
+    expect(await Promise.all(people.map((u) => balanceOf(u.id)))).toEqual(people.map(() => 100));
+    expect(await ledgerIsSound()).toBe(true);
+  }, 60_000);
 });

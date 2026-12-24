@@ -117,6 +117,7 @@ export async function settleOrder(orderId: string): Promise<Settlement> {
   if (unknown(status)) throw new Error(`paypal_capture_unknown ${status}`);
   const issue = data?.details?.[0]?.issue;
   if (issue === "ORDER_ALREADY_CAPTURED") return orderState(orderId);
+  if (issue === "ORDER_EXPIRED" || issue === "INVALID_RESOURCE_ID") return { state: "gone" };
   return { state: issue === "ORDER_NOT_APPROVED" ? "not_approved" : "error" };
 }
 
