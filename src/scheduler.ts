@@ -25,7 +25,7 @@ export async function drawTick(): Promise<void> {
         console.log(`sorteo ${r.slug}: lista cerrada con ${res.count} entradas, decide la ronda drand ${res.round} (${res.drawsAt.toISOString()})`);
         publishRafflesChanged();
       } else if (res.reason === "below_minimum") {
-        const refund = await refundRaffle(r.id);
+        const refund = await refundRaffle(r.id, { due: true });
         if (!refund) continue;
         console.log(`sorteo ${r.slug}: cancelado (${res.count}/${res.minTickets}), ${refund.orders} órdenes, ${refund.lingotes} lingotes devueltos`);
         publishRafflesChanged();

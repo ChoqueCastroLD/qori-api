@@ -5,12 +5,12 @@ import { createCommitment } from "../../fair";
 import { SHOW_VERSION } from "../../show";
 import { adminOnly } from "./guard";
 import { logAdmin } from "../../lib/adminLog";
-import { FAIR_VERSION, freezeRaffle, refundRaffle, soldCount } from "../../lib/draw";
+import { FAIR_VERSION, freezeRaffle, lockRaffle, refundRaffle, soldCount } from "../../lib/draw";
 import { readImage, storageConfigured, uploadObject } from "../../lib/storage";
 import { bustRafflesCache } from "../../lib/rafflesCache";
 import { bustBingo } from "../../lib/bingoLive";
 import { publishRafflesChanged } from "../../lib/liveRaffles";
-import { notifyCancelled, notifyOnce } from "../../lib/notify";
+import { forgetReminders, notifyCancelled, notifyOnce } from "../../lib/notify";
 
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 /** The games the show can stage today (older ones only live in replays). */
@@ -152,44 +152,51 @@ export const adminRaffles = new Elysia({ name: "admin-raffles", prefix: "/admin"
 
   // Edit a raffle; only the fields sent change. Text and photos can always be
   // fixed. Rules lock once the list is sealed, and changes made while people are
-  // already in are logged publicly on the raffle page.
+  // already in are logged publicly on the raffle page. All under the raffle's
+  // lock, so a sale or the closing can't slip in between checking and saving.
   .patch("/raffles/:id", async ({ params, body, set, actor }) => {
-    const raffle = await db.raffle.findUnique({ where: { id: params.id } });
-    if (!raffle) { set.status = 404; return { error: "not_found" }; }
-    const { title, description, images, intervalSec, closesAt, ...rules } = body;
-    const cosmetic: Prisma.RaffleUpdateInput = { title, description, images };
-    const wantsRules = Object.values({ ...rules, intervalSec, closesAt }).some((v) => v !== undefined);
-    const editable = (raffle.status === "OPEN" || raffle.status === "DRAFT") && !raffle.legacy;
-    if (wantsRules && !editable && !sameRules(raffle, body)) { set.status = 409; return { error: "locked", status: raffle.status }; }
+    const res = await db.$transaction(async (tx) => {
+      const raffle = await lockRaffle(tx, { id: params.id });
+      if (!raffle) return { code: 404, error: "not_found" };
+      const { title, description, images, intervalSec, closesAt, ...rules } = body;
+      const cosmetic: Prisma.RaffleUpdateInput = { title, description, images };
+      const wantsRules = Object.values({ ...rules, intervalSec, closesAt }).some((v) => v !== undefined);
+      const editable = (raffle.status === "OPEN" || raffle.status === "DRAFT") && !raffle.legacy;
+      if (wantsRules && !editable && !sameRules(raffle, body)) return { code: 409, error: "locked", status: raffle.status };
 
-    const data: any = editable ? { ...cosmetic, ...rules } : cosmetic;
-    if (editable) {
-      if (intervalSec !== undefined) data.bingoIntervalSec = intervalSec;
-      if (closesAt !== undefined) data.closesAt = closesAt ? new Date(closesAt) : null;
-      const sold = await soldCount(db, raffle);
-      const next = { ...raffle, ...data } as Raffle;
-      const goingLive = next.status === "OPEN";
-      const error =
-        next.totalTickets < sold ? "total_below_sold"
-          : next.minTickets > next.totalTickets ? "min_above_total"
-            : raffle.status === "OPEN" && next.status === "DRAFT" && sold > 0 ? "already_selling"
-              : sold > 0 && next.ticketPrice !== raffle.ticketPrice ? "price_locked"
-                : raffle.kind === "SHOW" && next.finale && !next.games.includes(next.finale) ? "finale_not_in_games"
-                  : goingLive && next.closesAt && next.closesAt.getTime() < Date.now() + 60_000 && next.closesAt.getTime() !== raffle.closesAt?.getTime() ? "date_in_past"
-                    : goingLive && !next.closesAt ? "date_required"
-                      : null;
-      if (error) { set.status = 422; return { error, sold }; }
-      if (raffle.status === "DRAFT" && goingLive) data.opensAt = new Date();
-      if (sold > 0) {
-        const at = new Date().toISOString();
-        const diff = TRACKED.filter((k) => data[k] !== undefined && String(data[k] instanceof Date ? data[k].toISOString() : data[k]) !== String(raffle[k] instanceof Date ? (raffle[k] as Date).toISOString() : raffle[k]))
-          .map((k) => ({ at, field: k, from: raffle[k], to: data[k] }));
-        if (diff.length) data.changeLog = [...(Array.isArray(raffle.changeLog) ? raffle.changeLog : []), ...diff];
+      const data: any = editable ? { ...cosmetic, ...rules } : cosmetic;
+      if (editable) {
+        if (intervalSec !== undefined) data.bingoIntervalSec = intervalSec;
+        if (closesAt !== undefined) data.closesAt = closesAt ? new Date(closesAt) : null;
+        const sold = await soldCount(tx, raffle);
+        const next = { ...raffle, ...data } as Raffle;
+        const goingLive = next.status === "OPEN";
+        const error =
+          next.totalTickets < sold ? "total_below_sold"
+            : next.minTickets > next.totalTickets ? "min_above_total"
+              : raffle.status === "OPEN" && next.status === "DRAFT" && sold > 0 ? "already_selling"
+                : sold > 0 && next.ticketPrice !== raffle.ticketPrice ? "price_locked"
+                  : raffle.kind === "SHOW" && next.finale && !next.games.includes(next.finale) ? "finale_not_in_games"
+                    // An open raffle may be saved with the date it already had.
+                    : goingLive && next.closesAt && next.closesAt.getTime() < Date.now() + 60_000 && !(raffle.status === "OPEN" && next.closesAt.getTime() === raffle.closesAt?.getTime()) ? "date_in_past"
+                      : goingLive && !next.closesAt ? "date_required"
+                        : null;
+        if (error) return { code: 422, error, sold };
+        if (raffle.status === "DRAFT" && goingLive) data.opensAt = new Date();
+        if (sold > 0) {
+          const at = new Date().toISOString();
+          const diff = TRACKED.filter((k) => data[k] !== undefined && String(data[k] instanceof Date ? data[k].toISOString() : data[k]) !== String(raffle[k] instanceof Date ? (raffle[k] as Date).toISOString() : raffle[k]))
+            .map((k) => ({ at, field: k, from: raffle[k], to: data[k] }));
+          if (diff.length) data.changeLog = [...(Array.isArray(raffle.changeLog) ? raffle.changeLog : []), ...diff];
+        }
       }
-    }
-    const updated = await db.raffle.update({ where: { id: raffle.id }, data });
-    logAdmin(actor, raffle.status === "DRAFT" && updated.status === "OPEN" ? "raffle.publish" : "raffle.edit", raffle.slug, body);
-    changed(raffle.slug);
+      return { before: raffle, updated: await tx.raffle.update({ where: { id: raffle.id }, data }) };
+    }, { timeout: 20_000 });
+    if ("code" in res) { const { code, ...problem } = res; set.status = code; return problem; }
+    const { before, updated } = res;
+    if (updated.closesAt?.getTime() !== before.closesAt?.getTime()) await forgetReminders(updated.id);
+    logAdmin(actor, before.status === "DRAFT" && updated.status === "OPEN" ? "raffle.publish" : "raffle.edit", before.slug, body);
+    changed(before.slug);
     return { ok: true, id: updated.id, status: updated.status, closesAt: updated.closesAt };
   }, {
     body: t.Object({
@@ -205,12 +212,12 @@ export const adminRaffles = new Elysia({ name: "admin-raffles", prefix: "/admin"
   // Hard-delete a raffle and everything tied to it. Irreversible, meant for
   // drafts and tests: once money moved, cancel it instead.
   .delete("/raffles/:id", async ({ params, set, actor }) => {
-    const raffle = await db.raffle.findUnique({ where: { id: params.id } });
-    if (!raffle) { set.status = 404; return { error: "not_found" }; }
-    const spent = await db.order.aggregate({ where: { raffleId: raffle.id, status: "CONFIRMED" }, _sum: { costLingotes: true } });
-    if ((spent._sum.costLingotes ?? 0) > 0) { set.status = 409; return { error: "has_paid_orders" }; }
     const res = await db.$transaction(async (tx) => {
+      const raffle = await lockRaffle(tx, { id: params.id });
+      if (!raffle) return { code: 404, error: "not_found" };
       const where = { raffleId: raffle.id };
+      const spent = await tx.order.aggregate({ where: { ...where, status: "CONFIRMED" }, _sum: { costLingotes: true } });
+      if ((spent._sum.costLingotes ?? 0) > 0) return { code: 409, error: "has_paid_orders" };
       const bingoWins = await tx.bingoWin.deleteMany({ where });
       const bingoCards = await tx.bingoCard.deleteMany({ where });
       await tx.bingoGame.deleteMany({ where });
@@ -219,11 +226,12 @@ export const adminRaffles = new Elysia({ name: "admin-raffles", prefix: "/admin"
       const orders = await tx.order.deleteMany({ where });
       await tx.notificationLog.deleteMany({ where });
       await tx.raffle.delete({ where: { id: raffle.id } });
-      return { winners: winners.count, tickets: tickets.count, orders: orders.count, bingoWins: bingoWins.count, bingoCards: bingoCards.count };
+      return { slug: raffle.slug, winners: winners.count, tickets: tickets.count, orders: orders.count, bingoWins: bingoWins.count, bingoCards: bingoCards.count };
     }, { timeout: 60_000 });
-    logAdmin(actor, "raffle.delete", raffle.slug, res);
-    changed(raffle.slug);
-    return { ok: true, deleted: { slug: raffle.slug, ...res } };
+    if ("code" in res) { set.status = res.code; return { error: res.error }; }
+    logAdmin(actor, "raffle.delete", res.slug, res);
+    changed(res.slug);
+    return { ok: true, deleted: res };
   })
 
   // Economics + full participant table of a raffle, tickets or bingo.

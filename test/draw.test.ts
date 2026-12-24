@@ -49,7 +49,7 @@ describe.skipIf(!HAS_DB)("draws", () => {
   test("the list is sealed and published BEFORE the round that decides exists", async () => {
     const r = await makeRaffle();
     await sell(r.slug, 4);
-    const res = await freezeRaffle(r.id);
+    const res = await freezeRaffle(r.id, { manual: true });
     if (!res.ok) throw new Error("not frozen");
     const sealed = await raffleOf(r.id);
     expect(sealed.status).toBe("CLOSED");
@@ -95,11 +95,13 @@ describe.skipIf(!HAS_DB)("draws", () => {
       expect([x.fairness.serverSeed, x.fairness.drandValue, x.fairness.drawDigest]).toEqual([null, null, null]);
     }
     expect(wins.body.wins).toEqual([]);
+    expect(me.body.user.unclaimedPrizes).toBe(0); // it's on every page, next to the balance
     expect(tickets.body.tickets.every((t: any) => t.win === null)).toBe(true);
     expect((await get(`/raffles/active`)).body.raffles.map((x: any) => x.slug)).toContain(r.slug); // shown as live
     await finishReveal(r.id);
     expect((await get(`/raffles/${r.slug}`)).body.winners.length).toBe(1);
     expect((await get("/me/wins", { as })).body.wins[0].claimCode).toMatch(/^QORI-/);
+    expect((await get("/auth/me", { as })).body.user.unclaimedPrizes).toBe(1);
     expect(me.body.user.balance).toBeGreaterThan(0);
   });
 
@@ -114,14 +116,14 @@ describe.skipIf(!HAS_DB)("draws", () => {
   test("two schedulers racing draw once; a crash half-way is recovered", async () => {
     const r = await makeRaffle();
     await sell(r.slug, 5);
-    await freezeRaffle(r.id); await roundHasPassed(r.id);
+    await freezeRaffle(r.id, { manual: true }); await roundHasPassed(r.id);
     const res = await Promise.all(Array.from({ length: 6 }, () => executeDraw(r.id)));
     expect(res.filter(Boolean).length).toBe(1);
     expect(await db.winner.count({ where: { raffleId: r.id } })).toBe(1);
 
     const c = await makeRaffle();
     await sell(c.slug, 3);
-    await freezeRaffle(c.id); await roundHasPassed(c.id);
+    await freezeRaffle(c.id, { manual: true }); await roundHasPassed(c.id);
     await db.$executeRaw`UPDATE "Raffle" SET status = 'DRAWING', "updatedAt" = now() - interval '5 minutes' WHERE id = ${c.id}`;
     expect(await recoverStuckDraws()).toBe(1);
     expect(await executeDraw(c.id)).not.toBeNull();
@@ -130,7 +132,7 @@ describe.skipIf(!HAS_DB)("draws", () => {
   test("a list tampered with after being sealed refuses to draw", async () => {
     const r = await makeRaffle();
     await sell(r.slug, 4);
-    await freezeRaffle(r.id); await roundHasPassed(r.id);
+    await freezeRaffle(r.id, { manual: true }); await roundHasPassed(r.id);
     await db.ticket.deleteMany({ where: { raffleId: r.id, number: (await db.ticket.findFirstOrThrow({ where: { raffleId: r.id } })).number } });
     await expect(executeDraw(r.id)).rejects.toThrow("changed after it was sealed");
     expect((await raffleOf(r.id)).status).toBe("CLOSED");

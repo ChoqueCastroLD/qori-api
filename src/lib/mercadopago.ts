@@ -4,10 +4,10 @@ import { getRates } from "./fx";
 import { fetchWithTimeout } from "./net";
 import type { FeeBreakdown } from "./topups";
 
-const MP_TOKEN = process.env.MP_ACCESS_TOKEN ?? "";
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
-const CURRENCY = process.env.MP_CURRENCY ?? "PEN";
-const FALLBACK_RATE = Number(process.env.MP_USD_RATE ?? 3.75); // USD → local (fallback)
+const MP_TOKEN = process.env.MP_ACCESS_TOKEN || "";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "https://qori.cc";
+const CURRENCY = process.env.MP_CURRENCY || "PEN";
+const FALLBACK_RATE = Number(process.env.MP_USD_RATE || 3.75); // USD → local (fallback)
 
 export function mpConfigured(): boolean {
   return !!MP_TOKEN;

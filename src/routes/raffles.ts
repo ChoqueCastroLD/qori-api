@@ -9,7 +9,7 @@ import { isRevealing, liteRaffle, publicRaffle, PUBLIC_USER, RAFFLE_INCLUDE, typ
 import { ballOrder, type BingoCols } from "../lib/bingo";
 import { withUser } from "./auth";
 
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "http://localhost:4321";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "http://localhost:4321";
 const LISTED = ["OPEN", "CLOSED", "DRAWING", "DRAWN", "CANCELLED"] as const;
 const ACTIVE = new Set(["OPEN", "CLOSED", "DRAWING"]);
 

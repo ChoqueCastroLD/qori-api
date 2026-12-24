@@ -2,7 +2,7 @@ import { timingSafeEqual } from "crypto";
 import { Elysia } from "elysia";
 import { withUser } from "../auth";
 
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? "";
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
 
 function tokenMatches(header: string | undefined): boolean {
   if (ADMIN_TOKEN.length < 16 || !header?.startsWith("Bearer ")) return false;

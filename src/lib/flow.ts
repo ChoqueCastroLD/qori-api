@@ -5,12 +5,12 @@ import { getRates } from "./fx";
 import { fetchWithTimeout } from "./net";
 import type { FeeBreakdown } from "./topups";
 
-const API_KEY = process.env.FLOW_API_KEY ?? "";
-const SECRET = process.env.FLOW_SECRET ?? "";
-const API_BASE = process.env.FLOW_API_BASE ?? "https://www.flow.cl/api";
-const CURRENCY = process.env.FLOW_CURRENCY ?? "PEN";
-const FALLBACK_RATE = Number(process.env.FLOW_USD_RATE ?? 3.75);
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
+const API_KEY = process.env.FLOW_API_KEY || "";
+const SECRET = process.env.FLOW_SECRET || "";
+const API_BASE = process.env.FLOW_API_BASE || "https://www.flow.cl/api";
+const CURRENCY = process.env.FLOW_CURRENCY || "PEN";
+const FALLBACK_RATE = Number(process.env.FLOW_USD_RATE || 3.75);
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "https://qori.cc";
 
 export function flowConfigured(): boolean {
   return !!(API_KEY && SECRET);

@@ -1,5 +1,5 @@
 import { Elysia, t } from "elysia";
-import type { User } from "@prisma/client";
+import type { Prisma, User } from "@prisma/client";
 import { db } from "../db";
 import { publicUser, withUser } from "./auth";
 import { publicBase, readImage, storageConfigured, uploadObject } from "../lib/storage";
@@ -39,6 +39,9 @@ function raffleCard(r: any) {
   const live = isRevealing(r);
   return { slug: r.slug, title: r.title, status: live ? "DRAWING" : r.status, images: r.images, kind: r.kind, closesAt: r.closesAt };
 }
+
+/** How many entries someone holds in a paid raffle isn't told until the draw. */
+const SECRET = { ticketPrice: { gt: 0 }, status: { in: ["OPEN", "CLOSED"] } } satisfies Prisma.RaffleWhereInput;
 
 export const me = new Elysia({ name: "me" })
   .use(withUser)
@@ -119,19 +122,20 @@ export const me = new Elysia({ name: "me" })
     const u = await db.user.findUnique({ where: { username: params.username.toLowerCase() } });
     if (!u) { set.status = 404; return { error: "not_found" }; }
     const [tickets, cards, wins, bingoWins, orders, activities, paid] = await Promise.all([
-      db.ticket.count({ where: { ownerId: u.id } }),
-      db.bingoCard.count({ where: { ownerId: u.id } }),
+      db.ticket.count({ where: { ownerId: u.id, NOT: { raffle: SECRET } } }),
+      db.bingoCard.count({ where: { ownerId: u.id, NOT: { raffle: SECRET } } }),
       db.winner.findMany({ where: { userId: u.id }, include: { raffle: { select: RAFFLE_CARD } } }),
       db.bingoWin.findMany({ where: { userId: u.id }, include: { raffle: { select: RAFFLE_CARD } } }),
-      db.order.findMany({ where: { userId: u.id, status: "CONFIRMED" }, include: { raffle: { select: { slug: true, title: true, images: true, kind: true } } }, orderBy: { createdAt: "desc" }, take: 60 }),
+      db.order.findMany({ where: { userId: u.id, status: "CONFIRMED" }, include: { raffle: { select: { slug: true, title: true, images: true, kind: true, status: true, ticketPrice: true } } }, orderBy: { createdAt: "desc" }, take: 60 }),
       db.activity.findMany({ where: { userId: u.id }, orderBy: { createdAt: "desc" }, take: 40 }),
       db.topUp.count({ where: { userId: u.id, status: "PAID" } }),
     ]);
     const told = [...wins, ...bingoWins].filter((w) => !isRevealing(w.raffle));
+    const secret = (r: { status: string; ticketPrice: number }) => r.ticketPrice > 0 && (r.status === "OPEN" || r.status === "CLOSED");
     const wonSlugs = new Map(told.map((w) => [w.raffle.slug, w]));
     const feed = [
       ...[...wonSlugs.values()].map((w) => ({ type: "win" as string, at: w.createdAt, raffle: { slug: w.raffle.slug, title: w.raffle.title, image: w.raffle.images[0] ?? null, kind: w.raffle.kind } })),
-      ...orders.map((o) => ({ type: "purchase" as string, at: o.createdAt, quantity: o.quantity, raffle: { slug: o.raffle.slug, title: o.raffle.title, image: o.raffle.images[0] ?? null, kind: o.raffle.kind } })),
+      ...orders.map((o) => ({ type: "purchase" as string, at: o.createdAt, quantity: secret(o.raffle) ? null : o.quantity, raffle: { slug: o.raffle.slug, title: o.raffle.title, image: o.raffle.images[0] ?? null, kind: o.raffle.kind } })),
       ...activities.map((a) => ({ type: a.type, at: a.createdAt, data: a.data })),
     ].sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 80);
     return {

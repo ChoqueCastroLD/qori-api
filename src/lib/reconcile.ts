@@ -1,7 +1,7 @@
 // Payments that completed at the provider but never reached us: the buyer closed
 // the tab before coming back, or a webhook got lost.
 import { db } from "../db";
-import { settleOrder, type Settlement } from "./paypal";
+import { orderState, settleOrder, type Settlement } from "./paypal";
 import { searchApprovedPayment } from "./mercadopago";
 import { creditTopupIfPending } from "./topups";
 
@@ -22,11 +22,16 @@ export async function creditPaypal(orderId: string, s: Settlement): Promise<bool
   return creditTopupIfPending(s.topupId, { providerRef: orderId, memoLabel: "Recarga PayPal", breakdown: s.breakdown });
 }
 
+/** An approved order is charged only while the buyer still expects it. */
+const CHARGE_FOR = 3 * DAY;
+/** PayPal can hold a payment for days (a bank transfer) or weeks (a review). */
+const FOLLOW_FOR = 30 * DAY;
+
 export async function reconcileTopups(now = Date.now()): Promise<number> {
   const pending = await db.topUp.findMany({
     where: {
       status: "PENDING", method: { in: ["PAYPAL", "MERCADOPAGO"] },
-      createdAt: { gt: new Date(now - 3 * DAY), lt: new Date(now - 2 * MIN) },
+      createdAt: { gt: new Date(now - FOLLOW_FOR), lt: new Date(now - 2 * MIN) },
     },
     orderBy: { createdAt: "desc" },
     take: 200,
@@ -36,8 +41,10 @@ export async function reconcileTopups(now = Date.now()): Promise<number> {
     if (t.checkedAt && now - t.checkedAt.getTime() < nextCheckDelay(t.checks)) continue;
     try {
       if (t.method === "PAYPAL" && t.providerRef) {
-        const s = await settleOrder(t.providerRef);
+        const s = await (now - t.createdAt.getTime() < CHARGE_FOR ? settleOrder : orderState)(t.providerRef);
         if (await creditPaypal(t.providerRef, s)) credited++;
+        // Expired without being paid: nothing left to wait for.
+        else if (s.state === "gone") await db.topUp.updateMany({ where: { id: t.id, status: "PENDING" }, data: { status: "FAILED" } });
       } else if (t.method === "MERCADOPAGO") {
         const pay = await searchApprovedPayment(t.id);
         if (pay && (await creditTopupIfPending(t.id, { providerRef: pay.id, memoLabel: "Recarga MercadoPago" }))) credited++;
@@ -52,13 +59,15 @@ export async function reconcileTopups(now = Date.now()): Promise<number> {
 }
 
 /**
- * Checkouts nobody finished within a week. FAILED only means "we stopped
- * waiting": if the money ever arrives, creditTopupIfPending still credits it.
- * Ones with an uploaded proof are left for a person to decide.
+ * Checkouts nobody finished within a week; those we can ask PayPal about, when
+ * we stop asking. FAILED only means "we stopped waiting": if the money ever
+ * arrives, creditTopupIfPending still credits it. Ones with an uploaded proof
+ * are left for a person to decide.
  */
 export async function expireAbandonedTopups(now = Date.now()): Promise<number> {
+  const before = (ms: number) => ({ createdAt: { lt: new Date(now - ms) } });
   const { count } = await db.topUp.updateMany({
-    where: { status: "PENDING", proofUrl: null, createdAt: { lt: new Date(now - 7 * DAY) } },
+    where: { status: "PENDING", proofUrl: null, OR: [before(FOLLOW_FOR + DAY), { ...before(7 * DAY), NOT: { method: "PAYPAL", providerRef: { not: null } } }] },
     data: { status: "FAILED" },
   });
   return count;

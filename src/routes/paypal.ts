@@ -2,7 +2,7 @@ import { Elysia, t } from "elysia";
 import { settleOrder } from "../lib/paypal";
 import { creditPaypal } from "../lib/reconcile";
 
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "https://qori.cc";
 
 export const paypal = new Elysia({ name: "paypal" })
   // PayPal sends the buyer back here after approving (?token=<orderId>).

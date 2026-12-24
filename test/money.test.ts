@@ -64,7 +64,7 @@ describe.skipIf(!HAS_DB)("money", () => {
     for (const u of users) await post(`/raffles/${r.slug}/buy`, { quantity: 2 }, { as: u });
     const res = await Promise.all(Array.from({ length: 5 }, () => refundRaffle(r.id)));
     expect(res.filter(Boolean)).toEqual([{ orders: 5, lingotes: 50 }]);
-    for (const u of users) expect((await db.user.findUniqueOrThrow({ where: { id: u.id } })).balance).toBe(22); // 20 + the 2 of bonus
+    for (const u of users) expect((await db.user.findUniqueOrThrow({ where: { id: u.id } })).balance).toBe(20); // as before entering: the bonus goes with the purchase
     expect(await ledgerIsSound()).toBe(true);
     expect((await post(`/raffles/${r.slug}/buy`, { quantity: 1 }, { as: users[0] })).body.error).toBe("raffle_not_open");
   });
@@ -134,7 +134,11 @@ describe.skipIf(!HAS_DB)("money", () => {
     const u = await makeUser();
     const old = { createdAt: new Date(Date.now() - 8 * 86_400_000) };
     await topupOf(u.id, old); await topupOf(u.id, { ...old, method: "CRYPTO", proofUrl: "TX123" }); await topupOf(u.id);
+    // PayPal can still tell us about this one.
+    const held = await topupOf(u.id, { ...old, providerRef: "ORDER9" });
     expect(await expireAbandonedTopups()).toBe(1);
+    expect((await db.topUp.findUniqueOrThrow({ where: { id: held.id } })).status).toBe("PENDING");
+    expect(await expireAbandonedTopups(Date.now() + 25 * 86_400_000)).toBe(2); // that one, and the recent one
   });
 
   test("a review link opened by a mail scanner approves nothing", async () => {

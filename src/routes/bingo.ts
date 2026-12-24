@@ -162,7 +162,10 @@ export const bingo = new Elysia({ name: "bingo" })
     const { raffle, game } = snap;
     const now = Date.now();
     const time = timelineOf(snap, now);
-    const { participants, lettersDone } = progressAt(snap, time.revealed);
+    const { participants: everyone, lettersDone } = progressAt(snap, time.revealed);
+    // Same rule as the participant list: while a paid bingo is on sale, how many
+    // cards each person holds is not told.
+    const participants = time.status === "waiting" && raffle.ticketPrice > 0 ? everyone.map((p) => ({ ...p, cards: null })) : everyone;
     const drawnBalls = ballsOut(snap, time.revealed);
     const last = drawnBalls.length ? drawnBalls[drawnBalls.length - 1] : null;
 

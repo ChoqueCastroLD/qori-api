@@ -2,7 +2,7 @@ import { Elysia } from "elysia";
 import { getStatus } from "../lib/flow";
 import { creditTopupIfPending } from "../lib/topups";
 
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "https://qori.cc";
 
 export const flow = new Elysia({ name: "flow" })
   // Flow server-to-server confirmation. Flow POSTs the token; we verify the real

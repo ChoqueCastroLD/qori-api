@@ -9,7 +9,9 @@ const url = process.env.TEST_DATABASE_URL;
 if (url && !/_test(\?|$)/.test(url)) throw new Error("TEST_DATABASE_URL debe apuntar a una base que termine en _test: las pruebas borran datos");
 
 export const mailbox: { to: string; subject: string; html: string; headers?: Record<string, string> }[] = [];
-export const paypalOrders = new Map<string, { topupId: string; value: string; approved: boolean; capture: "COMPLETED" | "PENDING"; captured: boolean }>();
+export const paypalOrders = new Map<string, { topupId: string; value: string; approved: boolean; capture: "COMPLETED" | "PENDING"; captured: boolean; down?: boolean }>();
+/** What the email provider does with the next requests: accept them, or time out after accepting. */
+export const provider = { emailFails: 0, seenKeys: [] as (string | null)[] };
 
 const hex = (b: ArrayBuffer) => Buffer.from(b).toString("hex");
 const servers = Bun.serve({
@@ -17,8 +19,13 @@ const servers = Bun.serve({
   async fetch(req) {
     const { pathname } = new URL(req.url);
     // --- email
-    if (pathname === "/emails") { mailbox.push(await req.json() as any); return Response.json({ id: "x" }); }
-    if (pathname === "/emails/batch") { mailbox.push(...(await req.json() as any[])); return Response.json({ data: [] }); }
+    if (pathname === "/emails" || pathname === "/emails/batch") {
+      const key = req.headers.get("idempotency-key"), body = await req.json() as any, seen = !!key && provider.seenKeys.includes(key);
+      provider.seenKeys.push(key);
+      if (!seen) mailbox.push(...(Array.isArray(body) ? body : [body])); // like the real one: a repeated key isn't sent again
+      if (provider.emailFails > 0) { provider.emailFails--; return new Response("upstream timeout", { status: 504 }); }
+      return Response.json({ id: "x", data: [] });
+    }
     // --- drand: deterministic, and like the real one randomness = sha256(signature)
     const round = pathname.match(/^\/public\/(\d+)$/)?.[1];
     if (round) {
@@ -36,6 +43,7 @@ const servers = Bun.serve({
     if (m) {
       const o = paypalOrders.get(m[1]);
       if (!o) return Response.json({ name: "RESOURCE_NOT_FOUND" }, { status: 404 });
+      if (o.down) return Response.json({ name: "INTERNAL_SERVICE_ERROR" }, { status: 503 });
       const view = () => ({
         id: m[1], status: "COMPLETED",
         purchase_units: [{ payments: { captures: [{ status: o.capture, custom_id: o.topupId, amount: { currency_code: "USD", value: o.value }, seller_receivable_breakdown: { gross_amount: { currency_code: "USD", value: o.value }, paypal_fee: { value: "0.35" }, net_amount: { value: (Number(o.value) - 0.35).toFixed(2) } } }] } }],

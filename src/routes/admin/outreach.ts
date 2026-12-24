@@ -6,7 +6,7 @@ import { db } from "../../db";
 import { adminOnly } from "./guard";
 import { logAdmin } from "../../lib/adminLog";
 import { announcementEmail, promoTo, raffleEventPromoEmail, sendBatch, sendEmail, type Mail } from "../../lib/email";
-import { applyLedgerStandalone } from "../../lib/wallet";
+import { applyLedger } from "../../lib/wallet";
 import { push } from "../../lib/push";
 import { REAL_USER } from "../../lib/testbots";
 import { safeNext } from "../../lib/redirect";
@@ -43,7 +43,7 @@ export const adminOutreach = new Elysia({ name: "admin-outreach", prefix: "/admi
   // A notice written by hand.
   .post("/announce", async ({ body, query, set, actor }) => {
     if (body.ctaUrl && !/^https:\/\/qori\.cc(\/|$)/.test(body.ctaUrl) && !safeNext(body.ctaUrl)) { set.status = 422; return { error: "invalid_url" }; }
-    const ctaUrl = body.ctaUrl?.startsWith("/") ? `${process.env.WEB_ORIGIN ?? "https://qori.cc"}${body.ctaUrl}` : body.ctaUrl;
+    const ctaUrl = body.ctaUrl?.startsWith("/") ? `${process.env.WEB_ORIGIN || "https://qori.cc"}${body.ctaUrl}` : body.ctaUrl;
     const mail = announcementEmail({ ...body, ctaUrl });
     if (query.test) return { ok: await sendEmail({ to: query.test, ...mail }), test: true, subject: mail.subject };
     if (query.confirm !== "SEND") return { dryRun: true, count: (await reach()).emails, ...(await reach()), subject: mail.subject };
@@ -67,8 +67,14 @@ export const adminOutreach = new Elysia({ name: "admin-outreach", prefix: "/admi
     let credited = 0;
     for (const u of targets) {
       try {
-        await applyLedgerStandalone({ userId: u.id, amount: body.lingotes, type: "ADJUSTMENT", refType: "promo", refId: body.tag, memo: body.note ?? "Regalo de qori" });
-        credited++;
+        // Checked again with the person locked: two tabs sending it at once.
+        const given = await db.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${u.id} FOR UPDATE`;
+          if (await tx.ledgerEntry.findFirst({ where: { userId: u.id, refType: "promo", refId: body.tag }, select: { id: true } })) return false;
+          await applyLedger(tx, { userId: u.id, amount: body.lingotes, type: "ADJUSTMENT", refType: "promo", refId: body.tag, memo: body.note ?? "Regalo de qori" });
+          return true;
+        });
+        if (given) credited++;
       } catch (e) { console.error("gift-all", u.id, e); }
     }
     logAdmin(actor, "outreach.gift", body.tag, { lingotes: body.lingotes, credited });

@@ -4,9 +4,9 @@
 import crypto from "crypto";
 import { fetchWithTimeout } from "./net";
 
-const API_KEY = process.env.NOWPAYMENTS_API_KEY ?? "";
-const IPN_SECRET = process.env.NOWPAYMENTS_IPN_SECRET ?? "";
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
+const API_KEY = process.env.NOWPAYMENTS_API_KEY || "";
+const IPN_SECRET = process.env.NOWPAYMENTS_IPN_SECRET || "";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "https://qori.cc";
 const API = "https://api.nowpayments.io/v1";
 
 export function nowpaymentsConfigured(): boolean {

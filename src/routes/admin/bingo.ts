@@ -6,7 +6,7 @@ import { bustRafflesCache } from "../../lib/rafflesCache";
 import { bustBingo } from "../../lib/bingoLive";
 import { freshCards } from "../bingo";
 import { lockRaffle } from "../../lib/draw";
-import { countBots, TESTBOT_PREFIX, testbotEmail } from "../../lib/testbots";
+import { countBots, isTestbot, testbotEmail, testbotsOf } from "../../lib/testbots";
 
 const bust = (slug: string) => { bustRafflesCache(); bustBingo(slug); };
 const LONG = { timeout: 60_000 };
@@ -22,7 +22,7 @@ export const adminBingo = new Elysia({ name: "admin-bingo", prefix: "/admin" })
       if (!raffle || raffle.kind !== "BINGO") return { error: "not_bingo" };
       if (raffle.status !== "OPEN") return { error: "not_open" };
       const existing = await tx.bingoCard.findMany({ where: { raffleId: raffle.id }, select: { key: true, seq: true, owner: { select: { role: true, email: true } } } });
-      if (existing.some((c) => c.owner.role !== "ADMIN" && !c.owner.email.startsWith(TESTBOT_PREFIX))) return { error: "has_real_players" };
+      if (existing.some((c) => c.owner.role !== "ADMIN" && !isTestbot(c.owner.email))) return { error: "has_real_players" };
       const want = Math.min(body.count ?? raffle.totalTickets, raffle.totalTickets - existing.length);
       if (want <= 0) return { slug: raffle.slug, created: 0, players: 0, totalCards: existing.length };
       const players = Math.max(1, Math.min(body.players ?? 6, want));
@@ -51,7 +51,7 @@ export const adminBingo = new Elysia({ name: "admin-bingo", prefix: "/admin" })
   .post("/raffles/:id/bingo-testclean", async ({ params, set, actor }) => {
     const raffle = await db.raffle.findUnique({ where: { id: params.id }, select: { id: true, slug: true } });
     if (!raffle) { set.status = 404; return { error: "not_found" }; }
-    const bots = await db.user.findMany({ where: { email: { startsWith: `${TESTBOT_PREFIX}${raffle.id}.` } }, select: { id: true } });
+    const bots = await db.user.findMany({ where: testbotsOf(raffle.id), select: { id: true } });
     const ids = bots.map((b) => b.id);
     const res = await db.$transaction(async (tx) => {
       const wins = await tx.bingoWin.deleteMany({ where: { OR: [{ userId: { in: ids } }, { card: { ownerId: { in: ids } } }] } });

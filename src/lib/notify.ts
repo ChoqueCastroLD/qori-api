@@ -29,6 +29,11 @@ export async function notifyOnce(raffleId: string, kind: string, fn: () => Promi
   return true;
 }
 
+/** The date moved: the reminders already sent were for the old one. */
+export async function forgetReminders(raffleId: string): Promise<void> {
+  await db.notificationLog.deleteMany({ where: { raffleId, kind: { in: ["closing-1h", "starting-5m"] } } });
+}
+
 const page = (r: { slug: string }) => `/sorteos/${r.slug}`;
 const toAll = (people: Person[], mail: { subject: string; html: string }): Outgoing[] => people.map((p) => ({ to: p.email, ...mail }));
 
@@ -56,19 +61,19 @@ export async function notifyLive(r: Raffle): Promise<void> {
 
 export async function notifyCancelled(r: Raffle, sold: number): Promise<void> {
   const [orders, open] = await Promise.all([
-    db.order.groupBy({ by: ["userId"], where: { raffleId: r.id, status: "REFUNDED" }, _sum: { costLingotes: true } }),
+    db.order.groupBy({ by: ["userId"], where: { raffleId: r.id, status: "REFUNDED" }, _sum: { costLingotes: true, bonusLingotes: true } }),
     db.raffle.findMany({ where: { status: "OPEN", blocked: false, legacy: false, closesAt: { gt: new Date() } }, orderBy: { closesAt: "asc" }, take: 3, select: { title: true, slug: true, ticketPrice: true } }),
   ]);
-  const refunded = new Map(orders.map((o) => [o.userId, o._sum.costLingotes ?? 0]));
+  const refunded = new Map(orders.map((o) => [o.userId, o._sum]));
   const people = await participants(r);
   await sendBatch(people.map((p) => ({
     to: p.email,
     ...raffleCancelledEmail({
-      title: r.title, refunded: refunded.get(p.id) ?? 0, sold, min: r.minTickets, kind: r.kind,
+      title: r.title, refunded: refunded.get(p.id)?.costLingotes ?? 0, bonus: refunded.get(p.id)?.bonusLingotes ?? 0, sold, min: r.minTickets, kind: r.kind,
       open: open.map((o) => ({ title: o.title, slug: o.slug, free: o.ticketPrice === 0 })),
     }),
   })));
-  await push(people.map((p) => p.id), { title: "Sorteo cancelado", body: `${r.title} no llegó al mínimo. Tus lingotes ya volvieron a tu saldo.`, url: "/sorteos", tag: `raffle-${r.slug}` });
+  await push(people.map((p) => p.id), { title: "Sorteo cancelado", body: `${r.title} ${sold < r.minTickets ? "no llegó al mínimo" : "no se hará"}.${r.ticketPrice > 0 ? " Tus lingotes ya volvieron a tu saldo." : ""}`, url: "/sorteos", tag: `raffle-${r.slug}` });
 }
 
 /**

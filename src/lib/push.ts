@@ -2,7 +2,7 @@
 // visitor ask "tell me when it starts" even without an account or an app.
 import { db } from "../db";
 
-const SUBJECT = process.env.PUSH_SUBJECT ?? "mailto:support@qori.cc";
+const SUBJECT = process.env.PUSH_SUBJECT || "mailto:support@qori.cc";
 const enc = new TextEncoder();
 
 export const b64u = (b: ArrayBuffer | Uint8Array): string => Buffer.from(b as Uint8Array).toString("base64url");

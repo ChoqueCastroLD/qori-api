@@ -47,7 +47,9 @@ export const verify = new Elysia({ name: "verify" })
       serverSeed: t.String({ maxLength: 200 }),
       commitment: t.String({ maxLength: 200 }),
       publicEntropy: t.String({ maxLength: 500 }),
-      ticketCount: t.Integer({ minimum: 1, maximum: 20_000 }),
+      // Beyond this it's a lot of CPU for a public endpoint; the site's verifier
+      // has no such limit, because it runs in the visitor's browser.
+      ticketCount: t.Integer({ minimum: 1, maximum: 5_000 }),
       winnersCount: t.Integer({ minimum: 1, maximum: 100 }),
       games: t.Array(t.Union(GAMES.map((g) => t.Literal(g))), { maxItems: 20 }),
       finale: t.Optional(t.Nullable(t.String({ maxLength: 40 }))),

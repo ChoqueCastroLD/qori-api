@@ -4,7 +4,7 @@ import { addClient, clientOf, joinRoom, publishReaction, removeClient, type RawS
 import { limited, LIMITS } from "../lib/rateLimit";
 import { withUser } from "./auth";
 
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "http://localhost:4321";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "http://localhost:4321";
 /** The only reactions the room can send (the picker in the bingo chat). */
 export const REACTIONS = ["🎉", "🔥", "🍀", "😂", "😱", "👏", "💚", "🤞"];
 

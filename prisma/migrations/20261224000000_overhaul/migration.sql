@@ -2,9 +2,6 @@
 -- and indexes. The previous release keeps working against this schema, so a
 -- rollback of the code never needs a rollback of the database.
 
--- DropIndex
-DROP INDEX "Order_raffleId_idx";
-
 -- AlterTable
 ALTER TABLE "Raffle" ADD COLUMN     "changeLog" JSONB,
 ADD COLUMN     "fairVersion" INTEGER,
@@ -106,3 +103,12 @@ CREATE UNIQUE INDEX "ledger_refund_once" ON "LedgerEntry"("refId") WHERE "type" 
 INSERT INTO "NotificationLog" ("id", "raffleId", "kind", "createdAt")
 SELECT 'mig_' || md5("id" || ':results'), "id", 'results', CURRENT_TIMESTAMP FROM "Raffle" WHERE "status" = 'DRAWN'
 ON CONFLICT ("raffleId", "kind") DO NOTHING;
+
+-- Raffles still to be drawn will use the first drand round after their list is
+-- sealed. Say so on their page from now on (the draw itself already does it).
+UPDATE "Raffle" SET "fairVersion" = 2, "entropySource" = 'drand: la primera ronda publicada después de cerrar la lista de participantes'
+WHERE "status" IN ('DRAFT', 'OPEN') AND NOT "legacy";
+
+-- DropIndex. Last on purpose: it waits for whoever is buying at that moment, and
+-- by now nothing they could be waiting for in turn is left to do.
+DROP INDEX "Order_raffleId_idx";

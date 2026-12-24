@@ -4,29 +4,32 @@ import { escapeHtml } from "./html";
 import { makeScopedToken } from "./emailToken";
 import { isTestbot } from "./testbots";
 
-const RESEND_API_KEY = process.env.RESEND_API_KEY ?? "";
-const RESEND_URL = process.env.RESEND_URL ?? "https://api.resend.com"; // overridable for local tests
-const EMAIL_FROM = process.env.EMAIL_FROM ?? "qori <no-reply@qori.cc>";
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
+const RESEND_API_KEY = process.env.RESEND_API_KEY || "";
+const RESEND_URL = process.env.RESEND_URL || "https://api.resend.com"; // overridable for local tests
+const EMAIL_FROM = process.env.EMAIL_FROM || "qori <no-reply@qori.cc>";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "https://qori.cc";
 
 export interface Mail { subject: string; html: string; }
 export interface Outgoing extends Mail { to: string; headers?: Record<string, string>; }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** POST to Resend, waiting and retrying when it says slow down or hiccups. */
+/** POST to Resend, waiting and retrying when it says slow down or hiccups. Every
+ * attempt carries the same key, so one that did arrive isn't sent twice. */
 async function post(path: string, body: unknown): Promise<boolean> {
+  const key = crypto.randomUUID();
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const res = await fetch(`${RESEND_URL}${path}`, {
         method: "POST",
-        headers: { authorization: `Bearer ${RESEND_API_KEY}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${RESEND_API_KEY}`, "content-type": "application/json", "idempotency-key": key },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(15_000),
       });
       if (res.ok) return true;
       const text = await res.text().catch(() => "");
-      if (res.status !== 429 && res.status < 500) { console.error("Resend rechazó el correo", res.status, text.slice(0, 300)); return false; }
+      // 409: the previous attempt is still being processed.
+      if (res.status !== 429 && res.status !== 409 && res.status < 500) { console.error("Resend rechazó el correo", res.status, text.slice(0, 300)); return false; }
     } catch (e) {
       console.error("Resend no respondió:", (e as Error).message);
     }
@@ -248,15 +251,17 @@ export function prizeClaimEmail(r: { title: string; slug: string; detail: string
   };
 }
 
-/** The raffle didn't reach its minimum: refund confirmed + what's open now. */
-export function raffleCancelledEmail(r: { title: string; refunded: number; sold: number; min: number; kind: string; open: { title: string; slug: string; free: boolean }[] }): Mail {
-  const unit = r.kind === "BINGO" ? "tarjetas" : "tickets";
+/** Cancelled, by falling short of its minimum or by us: refund + what's open. */
+export function raffleCancelledEmail(r: { title: string; refunded: number; bonus: number; sold: number; min: number; kind: string; open: { title: string; slug: string; free: boolean }[] }): Mail {
+  const unit = r.kind === "BINGO" ? "tarjetas" : "tickets", name = `<strong style="color:${INK}">${e(r.title)}</strong>`;
+  const why = r.sold < r.min ? `${name} necesitaba ${r.min} ${unit} y llegó a ${r.sold}, así que no se pudo realizar.` : `Tuvimos que cancelar ${name}. Lamentamos el cambio de planes.`;
+  const back = ` Los <strong style="color:${INK}">${r.refunded} lingotes</strong> que usaste ya están de vuelta en tu saldo.${r.bonus > 0 ? ` ${r.bonus === 1 ? "El que te regalamos" : `Los ${r.bonus} que te regalamos`} por esa compra ${r.bonus === 1 ? "se retiró" : "se retiraron"}.` : ""}`;
   const list = r.open.slice(0, 3).map((o) => `<li style="margin:7px 0"><a href="${WEB_ORIGIN}/sorteos/${o.slug}" style="color:${GREEN};font-weight:700;text-decoration:none">${e(o.title)}</a>${o.free ? " (gratis)" : ""}</li>`).join("");
   return {
     subject: r.refunded > 0 ? `${r.title} se canceló y te devolvimos tus lingotes` : `${r.title} se canceló`,
     html: template({
       heading: r.refunded > 0 ? "Te devolvimos tus lingotes" : "El sorteo se canceló",
-      body: `<strong style="color:${INK}">${e(r.title)}</strong> necesitaba ${r.min} ${unit} y llegó a ${r.sold}, así que no se pudo realizar.${r.refunded > 0 ? ` Los <strong style="color:${INK}">${r.refunded} lingotes</strong> que usaste ya están de vuelta en tu saldo.` : " Tu participación era gratis, así que no perdiste nada."}${list ? `<p style="margin:16px 0 0">Ahora mismo están abiertos:</p><ul style="padding-left:18px;margin:8px 0 0">${list}</ul>` : ""}`,
+      body: `${why}${r.refunded > 0 ? back : " Tu participación era gratis, así que no perdiste nada."}${list ? `<p style="margin:16px 0 0">Ahora mismo están abiertos:</p><ul style="padding-left:18px;margin:8px 0 0">${list}</ul>` : ""}`,
       cta: { label: "Ver sorteos", url: `${WEB_ORIGIN}/sorteos` },
     }),
   };

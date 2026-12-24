@@ -29,7 +29,8 @@ bun run typecheck
 | `src/scheduler.ts` | Lo que ocurre solo: sellar y sortear, avisos, conciliación de pagos, limpieza. |
 | `src/lib/draw.ts` | El corazón: sellar la lista, sortear, cancelar y devolver. Todo dentro de transacciones. |
 | `src/show.ts`, `src/lib/bingo.ts`, `src/fair.ts` | Los algoritmos, puros y sin dependencias. |
-| `src/lib/raffleView.ts` | Qué se puede contar y cuándo: nadie ve un resultado antes de que termine el show. |
+| `src/lib/raffleView.ts` | Qué se puede contar y cuándo: ni ganadores ni semilla hasta que termina el show. (`/raffles/:slug/show` sí lleva el show completo desde que empieza, porque el reproductor lo necesita: quien lea esos datos se adelanta, pero la venta ya cerró.) |
+| `src/lib/rafflesCache.ts` | Lo público se calcula una vez para todos: cuando empieza un sorteo, cientos piden lo mismo en el mismo segundo. |
 | `src/lib/liveRaffles.ts` | Tiempo real por WebSocket: ventas, chat, reacciones, cuánta gente mira. |
 | `src/lib/wallet.ts` | Todo movimiento de lingotes pasa por aquí y queda en el libro. |
 | `src/routes/admin/` | El panel. Cada acción sensible queda en `AdminLog`. |
@@ -39,6 +40,8 @@ bun run typecheck
 - **Los algoritmos publicados no se tocan.** Un sorteo de hace un año tiene que seguir verificándose. Para cambiar algo, una versión nueva.
 - **El saldo solo cambia con `applyLedger`**, que escribe el movimiento y el saldo en la misma transacción.
 - **Lo que acredita dinero es idempotente.** Un aviso de pago puede llegar dos veces.
+- **Cancelar deja a cada quien como antes de entrar**: vuelve lo que gastó y se retira el lingote de regalo de esa compra.
+- **Lo que lee un sorteo para después escribirlo va bajo `lockRaffle`**: compras, cierre, ediciones del panel.
 - Los envíos masivos exigen `?confirm=SEND`; sin eso solo dicen a cuánta gente llegarían.
 - Las migraciones suman, no rompen: la versión anterior tiene que poder seguir corriendo mientras se despliega la nueva.
 - Los secretos van en variables de entorno. `.env.example` las enumera todas.
@@ -46,3 +49,13 @@ bun run typecheck
 ## Producción
 
 El contenedor aplica las migraciones al arrancar y responde en `/api/health` (`drawLoopAgeSec` dice hace cuánto se revisaron los sorteos). Al recibir la señal de apagado termina lo que está haciendo antes de salir.
+
+**Antes de desplegar**, que no haya un sorteo cerrándose: ninguno en `CLOSED` o `DRAWING`, ni en `OPEN` con cierre en la próxima media hora.
+
+**Si una migración falla**, la base queda como estaba, pero el contenedor (y el anterior, si se reinicia) se niega a arrancar hasta que se diga qué pasó: `bunx prisma migrate resolve --rolled-back <migración>`, corregir la causa y volver a desplegar.
+
+**Para volver a una versión anterior a diciembre de 2026** la base sirve tal cual, con un cuidado: esa versión no conoce el show número 3. Que no haya sorteos en `CLOSED`, y antes de cambiar:
+
+```sql
+UPDATE "Raffle" SET "showVersion" = 2 WHERE "status" IN ('DRAFT', 'OPEN') AND "showVersion" = 3;
+```

@@ -2,7 +2,7 @@ import type { User } from "@prisma/client";
 import { db } from "../db";
 import { randomInt } from "./random";
 
-export const SESSION_TTL_DAYS = Number(process.env.SESSION_TTL_DAYS ?? 30);
+export const SESSION_TTL_DAYS = Number(process.env.SESSION_TTL_DAYS || 30);
 export const SESSION_COOKIE = "qori_session";
 const DAY = 24 * 60 * 60 * 1000;
 

@@ -14,7 +14,7 @@ import { randomDigits } from "../lib/random";
 import { safeNext } from "../lib/redirect";
 import { cleanText, isOffensive } from "../lib/chatFilter";
 
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "http://localhost:4321";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "http://localhost:4321";
 const isProd = process.env.NODE_ENV === "production";
 
 const codeHashFor = (code: string, email: string) => sha256Hex(`${code}:${email}`);
@@ -231,11 +231,14 @@ export const auth = new Elysia({ name: "auth" })
     set.headers["cache-control"] = "no-store";
     if (!user) return { user: null };
     // "Tickets" everywhere means entries still in play or played: both kinds.
+    // A prize only counts once everybody has seen it come out: this number is on
+    // every page, and it must not tell the winner before the show does.
+    const shown = { lte: new Date() };
     const [tickets, cards, wins, bingoWins] = await Promise.all([
       db.ticket.count({ where: { ownerId: user.id } }),
       db.bingoCard.count({ where: { ownerId: user.id } }),
-      db.winner.count({ where: { userId: user.id, prizeStatus: "PENDING", raffle: { legacy: false } } }),
-      db.bingoWin.count({ where: { userId: user.id, prizeStatus: "PENDING", raffle: { bingoGame: { endsAt: { lte: new Date() } } } } }),
+      db.winner.count({ where: { userId: user.id, prizeStatus: "PENDING", raffle: { legacy: false, OR: [{ show: null }, { show: { endsAt: null } }, { show: { endsAt: shown } }] } } }),
+      db.bingoWin.count({ where: { userId: user.id, prizeStatus: "PENDING", raffle: { bingoGame: { endsAt: shown } } } }),
     ]);
     return { user: { ...publicUser(user), ticketCount: tickets + cards, unclaimedPrizes: wins + bingoWins } };
   })

@@ -1,12 +1,12 @@
 import { AwsClient } from "aws4fetch";
 
 // Cloudflare R2 (S3-compatible) object storage. Credentials live in env only.
-const ENDPOINT = process.env.R2_ENDPOINT ?? ""; // https://<acct>.r2.cloudflarestorage.com
-const BUCKET = process.env.R2_BUCKET ?? "";
-const ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID ?? "";
-const SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY ?? "";
+const ENDPOINT = process.env.R2_ENDPOINT || ""; // https://<acct>.r2.cloudflarestorage.com
+const BUCKET = process.env.R2_BUCKET || "";
+const ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID || "";
+const SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY || "";
 // Public base for serving objects (custom domain), no trailing slash.
-const PUBLIC_BASE = (process.env.R2_PUBLIC_BASE_URL ?? "").replace(/\/$/, "");
+const PUBLIC_BASE = (process.env.R2_PUBLIC_BASE_URL || "").replace(/\/$/, "");
 
 export function storageConfigured(): boolean {
   return !!(ENDPOINT && BUCKET && ACCESS_KEY_ID && SECRET_ACCESS_KEY && PUBLIC_BASE);

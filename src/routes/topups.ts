@@ -15,14 +15,18 @@ import { limited, LIMITS } from "../lib/rateLimit";
 import { simplePage, escapeHtml } from "../lib/html";
 import { cleanText } from "../lib/chatFilter";
 
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
-const REVIEW_EMAIL = process.env.REVIEW_EMAIL ?? "";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "https://qori.cc";
+const REVIEW_EMAIL = process.env.REVIEW_EMAIL || "";
 const REVIEW_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 
 function requireUser(user: User | null, set: any): user is User {
   if (!user) { set.status = 401; return false; }
   return true;
 }
+
+/** Paid outside any gateway, so a person looks at the receipt. Those that went
+ * through one settle on their own: a receipt must never get them approved. */
+const isManual = (x: { method: string; providerRef: string | null }) => x.method === "YAPE" || (x.method === "CRYPTO" && !x.providerRef);
 
 /** What the browser needs to know about a top-up (no provider internals). */
 const publicTopup = (x: any) => ({
@@ -75,6 +79,7 @@ export const topups = new Elysia({ name: "topups" })
     const topup = await db.topUp.findUnique({ where: { id: params.id } });
     if (!topup || topup.userId !== user.id) { set.status = 404; return { error: "not_found" }; }
     if (topup.status !== "PENDING") { set.status = 422; return { error: "already_processed" }; }
+    if (!isManual(topup)) { set.status = 422; return { error: "not_a_manual_method" }; }
     const updated = await db.topUp.update({ where: { id: topup.id }, data: { proofUrl: cleanText(body.proofUrl) } });
     return { topup: publicTopup(updated) };
   }, { body: t.Object({ proofUrl: t.String({ minLength: 4, maxLength: 500 }) }) })
@@ -85,6 +90,7 @@ export const topups = new Elysia({ name: "topups" })
     const topup = await db.topUp.findUnique({ where: { id: params.id } });
     if (!topup || topup.userId !== user.id) { set.status = 404; return { error: "not_found" }; }
     if (topup.status !== "PENDING") { set.status = 422; return { error: "already_processed" }; }
+    if (!isManual(topup)) { set.status = 422; return { error: "not_a_manual_method" }; }
     if (topup.expiresAt && Date.now() > topup.expiresAt.getTime()) { set.status = 410; return { error: "expired" }; }
     if (!storageConfigured()) { set.status = 503; return { error: "storage_not_configured" }; }
     if (limited(`upload:${user.id}`, LIMITS.uploadPerUser)) { set.status = 429; return { error: "too_many_requests" }; }
@@ -145,7 +151,7 @@ async function reviewable(token: string | undefined) {
   const id = token ? await verifyScopedToken(token, "topup_review") : null;
   if (!id) return simplePage("Enlace inválido o vencido", "Revisa la recarga desde el panel de administración.", "bad");
   const topup = await db.topUp.findUnique({ where: { id }, include: { user: { select: { nickname: true, email: true } } } });
-  if (!topup) return simplePage("No encontrada", "La recarga no existe.", "bad");
+  if (!topup || !isManual(topup)) return simplePage("No encontrada", "Esta recarga no se aprueba a mano.", "bad");
   if (topup.status === "PAID") return simplePage("Ya estaba aprobada", "Esta recarga ya fue acreditada.", "ok");
   if (topup.status !== "PENDING") return simplePage("Ya estaba rechazada", "Esta recarga ya se había rechazado.", "bad");
   return topup;

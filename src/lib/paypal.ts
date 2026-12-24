@@ -2,11 +2,11 @@
 import type { FeeBreakdown } from "./topups";
 import { fetchWithTimeout } from "./net";
 
-const CID = process.env.PAYPAL_CLIENT_ID ?? "";
-const SECRET = process.env.PAYPAL_SECRET ?? "";
+const CID = process.env.PAYPAL_CLIENT_ID || "";
+const SECRET = process.env.PAYPAL_SECRET || "";
 const BASE = process.env.PAYPAL_BASE
-  ?? ((process.env.PAYPAL_ENV ?? "live") === "sandbox" ? "https://api-m.sandbox.paypal.com" : "https://api-m.paypal.com");
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
+  || ((process.env.PAYPAL_ENV || "live") === "sandbox" ? "https://api-m.sandbox.paypal.com" : "https://api-m.paypal.com");
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "https://qori.cc";
 const TIMEOUT = 15_000;
 
 export function paypalConfigured(): boolean {
@@ -94,20 +94,30 @@ function readOrder(d: any): Settlement {
   return { state: "not_approved", topupId };
 }
 
-/** Capture an approved order, or read its result if it was captured before
- * (the buyer reloaded the page, or we crashed right after charging). */
-export async function settleOrder(orderId: string): Promise<Settlement> {
-  const id = encodeURIComponent(orderId);
-  const cap = await call("POST", `/v2/checkout/orders/${id}/capture`, {});
-  if (cap.status < 300) return readOrder(cap.data);
-  if (cap.status === 404) return { state: "gone" };
-  const issue = cap.data?.details?.[0]?.issue;
-  if (issue === "ORDER_ALREADY_CAPTURED") {
-    const order = await call("GET", `/v2/checkout/orders/${id}`);
-    return order.status < 300 ? readOrder(order.data) : { state: "error" };
-  }
-  if (issue === "ORDER_NOT_APPROVED") return { state: "not_approved" };
+/** An answer that says nothing about the payment: a hiccup, a rate limit or
+ * our own credentials. Whoever asked must not conclude that it wasn't paid. */
+const unknown = (status: number) => status === 401 || status === 408 || status === 429 || status >= 500;
+
+/** What became of an order, without charging anything. Throws if unknown. */
+export async function orderState(orderId: string): Promise<Settlement> {
+  const { status, data } = await call("GET", `/v2/checkout/orders/${encodeURIComponent(orderId)}`);
+  if (status < 300) return readOrder(data);
+  if (status === 404) return { state: "gone" };
+  if (unknown(status)) throw new Error(`paypal_order_unknown ${status}`);
   return { state: "error" };
+}
+
+/** Capture an approved order, or read its result if it was captured before
+ * (the buyer reloaded the page, or we crashed right after charging). Throws
+ * when PayPal didn't say whether it charged. */
+export async function settleOrder(orderId: string): Promise<Settlement> {
+  const { status, data } = await call("POST", `/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {});
+  if (status < 300) return readOrder(data);
+  if (status === 404) return { state: "gone" };
+  if (unknown(status)) throw new Error(`paypal_capture_unknown ${status}`);
+  const issue = data?.details?.[0]?.issue;
+  if (issue === "ORDER_ALREADY_CAPTURED") return orderState(orderId);
+  return { state: issue === "ORDER_NOT_APPROVED" ? "not_approved" : "error" };
 }
 
 /** Read an order's capture breakdown (to backfill fees). */

@@ -10,7 +10,7 @@ export const DRAND_GENESIS = 1595431050; // unix seconds of round 1
 export const DRAND_PERIOD = 30; // seconds
 
 // Independent relays of the same beacon: if one is down the draw still happens.
-const RELAYS = (process.env.DRAND_URLS ?? "https://api.drand.sh,https://api2.drand.sh,https://drand.cloudflare.com")
+const RELAYS = (process.env.DRAND_URLS || "https://api.drand.sh,https://api2.drand.sh,https://drand.cloudflare.com")
   .split(",").map((u) => u.trim().replace(/\/$/, "")).filter(Boolean);
 
 export interface DrandRound { round: number; randomness: string; }

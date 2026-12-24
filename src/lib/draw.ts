@@ -74,7 +74,11 @@ export function soldCount(client: Tx | typeof db, raffle: Pick<Raffle, "id" | "k
 
 export type FreezeResult =
   | { ok: true; round: number; drawsAt: Date; count: number }
-  | { ok: false; reason: "not_open" | "below_minimum" | "blocked"; count: number; minTickets: number };
+  | { ok: false; reason: "not_open" | "not_due" | "below_minimum" | "blocked"; count: number; minTickets: number };
+
+/** Still time to sell. Asked again under the lock: the admin may have moved the
+ * date while the scheduler was busy with another raffle. */
+const notDue = (r: Pick<Raffle, "closesAt">) => !r.closesAt || r.closesAt.getTime() > Date.now();
 
 /**
  * Seal the participant list and commit to the drand round that will decide it:
@@ -85,6 +89,7 @@ export async function freezeRaffle(raffleId: string, opts: { manual?: boolean } 
     const raffle = await lockRaffle(tx, { id: raffleId });
     if (!raffle || raffle.status !== "OPEN") return { ok: false, reason: "not_open", count: 0, minTickets: raffle?.minTickets ?? 0 };
     if (raffle.blocked) return { ok: false, reason: "blocked", count: 0, minTickets: raffle.minTickets };
+    if (!opts.manual && notDue(raffle)) return { ok: false, reason: "not_due", count: 0, minTickets: raffle.minTickets };
     const { root, count } = await computeRoot(tx, raffle);
     // An empty raffle can't have a winner even when its minimum is 0.
     if (count < Math.max(1, raffle.minTickets)) return { ok: false, reason: "below_minimum", count, minTickets: raffle.minTickets };
@@ -228,26 +233,33 @@ async function settleBingo(raffle: Raffle, digest: string, settle: Settle) {
 /**
  * Put back raffles whose draw died half-way (a crash or a deploy at the worst
  * moment). Drawing takes seconds, so anything older than a minute is orphaned.
+ * One that never got its drand round (the release before December 2026 fixed it
+ * later) has to be sealed again, so it goes back a step further.
  */
 export async function recoverStuckDraws(olderThanMs = 60_000): Promise<number> {
-  const { count } = await db.raffle.updateMany({
-    where: { status: "DRAWING", drawnAt: null, updatedAt: { lt: new Date(Date.now() - olderThanMs) } },
-    data: { status: "CLOSED" },
-  });
-  return count;
+  const orphan = { status: "DRAWING", drawnAt: null, updatedAt: { lt: new Date(Date.now() - olderThanMs) } } as const;
+  const unsealed = await db.raffle.updateMany({ where: { ...orphan, drandRound: null }, data: { status: "OPEN" } });
+  const sealed = await db.raffle.updateMany({ where: orphan, data: { status: "CLOSED" } });
+  return unsealed.count + sealed.count;
 }
 
 // ---------------------------------------------------------------- refund
 
 /**
- * Cancel a raffle and give every spent lingote back. The status change is the
- * claim: a second call (another tick, an impatient admin) finds it already
- * CANCELLED and does nothing. Returns null when there was nothing to cancel.
+ * Cancel a raffle and leave everybody as they were before entering: the
+ * lingotes they spent come back, and the ones we gave them for that purchase go
+ * (docs/SCOPE.md). Otherwise buying into raffles that won't make it would mint
+ * lingotes out of nothing. Both movements show in the wallet.
+ *
+ * The status change is the claim: a second call (another tick, an impatient
+ * admin) finds it already CANCELLED and does nothing. Returns null when there
+ * was nothing to cancel. `due`: only if its closing time really passed.
  */
-export async function refundRaffle(raffleId: string): Promise<{ orders: number; lingotes: number } | null> {
+export async function refundRaffle(raffleId: string, opts: { due?: boolean } = {}): Promise<{ orders: number; lingotes: number } | null> {
   const res = await db.$transaction(async (tx) => {
     const raffle = await lockRaffle(tx, { id: raffleId });
     if (!raffle || raffle.status === "CANCELLED" || raffle.status === "DRAWN" || raffle.status === "DRAWING") return null;
+    if (opts.due && notDue(raffle)) return null;
     await tx.raffle.update({ where: { id: raffleId }, data: { status: "CANCELLED" } });
     const orders = await tx.order.findMany({ where: { raffleId, status: "CONFIRMED" }, orderBy: { createdAt: "asc" } });
     let lingotes = 0;
@@ -259,6 +271,13 @@ export async function refundRaffle(raffleId: string): Promise<{ orders: number; 
           refType: "order", refId: o.id, memo: `Reembolso: ${raffle.title} cancelado`,
         });
         lingotes += o.costLingotes;
+        // Never overdraws: an entry costs at least the lingote it gives.
+        if (o.bonusLingotes > 0) {
+          await applyLedger(tx, {
+            userId: o.userId, amount: -Math.min(o.bonusLingotes, o.costLingotes), type: "TICKET_BONUS",
+            refType: "order", refId: o.id, memo: `Regalo de esa compra: ${raffle.title} cancelado`,
+          });
+        }
       }
     }
     await tx.order.updateMany({ where: { raffleId, status: "CONFIRMED" }, data: { status: "REFUNDED" } });

@@ -23,8 +23,8 @@ import { Unauthorized } from "./routes/admin/guard";
 import { drawLoopAge } from "./scheduler";
 import { connectionCount } from "./lib/liveRaffles";
 
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "http://localhost:4321";
-const VERSION = (process.env.SOURCE_COMMIT ?? "dev").slice(0, 7);
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "http://localhost:4321";
+const VERSION = (process.env.SOURCE_COMMIT || "dev").slice(0, 7);
 
 export const app = new Elysia({ prefix: "/api" })
   // One JSON shape for every failure, and never a stack trace or a query in it.

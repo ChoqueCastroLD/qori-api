@@ -3,7 +3,7 @@ export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
+const WEB_ORIGIN = process.env.WEB_ORIGIN || "https://qori.cc";
 
 /** Minimal branded page for links opened from an email. `body` is trusted HTML. */
 export function simplePage(title: string, body: string, tone: "ok" | "bad" | "neutral" = "neutral"): string {

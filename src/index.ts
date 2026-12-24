@@ -2,7 +2,7 @@ import { app } from "./app";
 import { db } from "./db";
 import { startScheduler } from "./scheduler";
 
-const PORT = Number(process.env.PORT ?? 3000);
+const PORT = Number(process.env.PORT || 3000);
 
 app.listen(PORT);
 console.log(`qori-api en http://localhost:${PORT}`);

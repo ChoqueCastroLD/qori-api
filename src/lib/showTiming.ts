@@ -59,7 +59,9 @@ function bombsMs(stage: ShowStage): number {
 function rouletteMs(stage: ShowStage): number {
   const OPEN = 440, INS_EACH = 280, CLOSE = 340, WHIRL = 1250, SPIN1 = 2300, SPIN2 = 420, AIM = 640, RESULT = 660, CELEB = 4600;
   type Shot = { cycle: number; bullets: number; shot: number };
-  const shots = (stage.data?.shots as Shot[]) ?? [];
+  // Older shows don't say how each shot went: the player makes it one bullet and
+  // one shot per elimination, and so does this.
+  const shots = (stage.data?.shots as Shot[]) ?? (stage.eliminated ?? []).map((_, i) => ({ cycle: i + 1, bullets: 1, shot: 0 }));
   let t = 400, prevCycle = 0;
   for (const sh of shots) {
     if (sh.cycle !== prevCycle) { t += OPEN + sh.bullets * INS_EACH + CLOSE + WHIRL; prevCycle = sh.cycle; }
