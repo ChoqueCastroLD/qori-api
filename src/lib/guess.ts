@@ -31,10 +31,10 @@ const topOf = (t: Table): TopGuesser[] =>
   [...t.scores].filter(([, s]) => s.hits > 0).sort(([, a], [, b]) => b.hits - a.hits || a.at - b.at).slice(0, 5).map(([userId, s]) => ({ userId, nickname: s.name, hits: s.hits }));
 
 /** Choose (or change one's mind) for the next ball. False when it's too late. */
-export async function castGuess(slug: string, who: Guesser, letter: Column, now = Date.now()): Promise<boolean> {
+export async function castGuess(slug: string, who: Guesser, letter: Column, at?: number): Promise<boolean> {
   const snap = await bingoSnapshot(slug);
   if (!snap?.game) return false;
-  const time = timelineOf(snap, now), startsAt = snap.game.startsAt.getTime(), ball = time.revealed + 1;
+  const time = timelineOf(snap, at ?? Date.now()), startsAt = snap.game.startsAt.getTime(), ball = time.revealed + 1;
   if (time.status !== "drawing" || time.nextBallInMs < CLOSES_MS) return false;
   let t = tables.get(slug);
   if (!t || t.startsAt !== startsAt) tables.set(slug, (t = { startsAt, ball: 0, votes: new Map(), scores: new Map(), telling: false }));
