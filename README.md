@@ -32,6 +32,7 @@ bun run typecheck
 | `src/lib/raffleView.ts` | Qué se puede contar y cuándo: ni ganadores ni semilla hasta que termina el show. (`/raffles/:slug/show` sí lleva el show completo desde que empieza, porque el reproductor lo necesita: quien lea esos datos se adelanta, pero la venta ya cerró.) |
 | `src/lib/rafflesCache.ts` | Lo público se calcula una vez para todos: cuando empieza un sorteo, cientos piden lo mismo en el mismo segundo. |
 | `src/lib/liveRaffles.ts` | Tiempo real por WebSocket: ventas, chat, reacciones, cuánta gente mira. |
+| `src/lib/guess.ts` | "¿Qué letra sale?", el juego entre bola y bola del bingo. Vive en memoria: no cuesta, no da premio y no toca el sorteo. |
 | `src/lib/wallet.ts` | Todo movimiento de lingotes pasa por aquí y queda en el libro. |
 | `src/routes/admin/` | El panel. Cada acción sensible queda en `AdminLog`. |
 
