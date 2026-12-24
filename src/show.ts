@@ -400,3 +400,144 @@ export function generateShowV2(opts: {
 
   return { ticketCount: N, winnersCount: W, winners, stages };
 }
+
+// ===========================================================================
+// Show algorithm v3 - same idea as v2 (one digest seeds real per-game sims and
+// the winners are whoever survives), but it works for ANY size of raffle:
+//
+//  - v2 needed >= 20 tickets and fell back to v1 below that. v1 carries no
+//    revolver script, so small raffles ended on a roulette that never fired.
+//  - v2 always kept exactly 10 finalists, so a raffle with 10 winners had
+//    nobody left to eliminate in the final.
+//  - v2 bombs always used a 10-column grid, which overflows the screen past
+//    ~120 tickets.
+//  - v2 listed the winners in ticket order, so 1st place always went to the
+//    lowest number. v3 draws the finishing order.
+//
+// v1 and v2 stay untouched: every past draw must keep re-verifying with the
+// exact algorithm that produced it.
+// ===========================================================================
+
+/** Most slots the revolver ring can show and still be readable. */
+export const MAX_RING = 24;
+
+/** Columns for the bomb grid: 10 for small fields, growing to stay on screen. */
+export function bombColumns(alive: number): number {
+  return Math.max(5, Math.min(40, alive <= 100 ? Math.min(10, Math.max(5, Math.ceil(Math.sqrt(alive * 1.7)))) : Math.ceil(Math.sqrt(alive * 1.7))));
+}
+
+/** v2's "wandering cross" with a grid that fits the field. */
+function bombsSimV3(rng: () => number, alive: number[], targetSurvivors: number): { eliminated: number[]; data: Record<string, unknown> } {
+  const COLS = bombColumns(alive.length);
+  let liv = shuffle(rng, alive.slice());
+  const gridOrder = liv.slice();
+  const events: Record<string, unknown>[] = [];
+  const eliminated: number[] = [];
+  const remove = (victims: number[]) => { const vs = new Set(victims); liv = liv.filter((x) => !vs.has(x)); eliminated.push(...victims); };
+
+  while (liv.length > targetSurvivors) {
+    const rem = liv.length - targetSurvivors;
+    const pos = new Map<number, number>(); liv.forEach((id, i) => pos.set(id, i));
+    const row = (id: number) => Math.floor(pos.get(id)! / COLS);
+    const col = (id: number) => pos.get(id)! % COLS;
+    const dist = (id: number, r: number, c: number) => Math.abs(row(id) - r) + Math.abs(col(id) - c);
+    if (rem >= 8) {
+      const target = liv[randInt(rng, liv.length)];
+      const tr = row(target), tc = col(target);
+      let victims = liv.filter((id) => row(id) === tr || col(id) === tc);
+      victims.sort((a, b) => dist(a, tr, tc) - dist(b, tr, tc));
+      if (victims.length > rem) victims = victims.slice(0, rem);
+      events.push({ type: "cross", target, victims });
+      remove(victims);
+    } else if (rem >= 2) {
+      const host = liv[randInt(rng, liv.length)];
+      const hr = row(host), hc = col(host);
+      const victims = liv.filter((id) => id !== host).sort((a, b) => dist(a, hr, hc) - dist(b, hr, hc)).slice(0, rem);
+      events.push({ type: "pine", host, victims });
+      remove(victims);
+    } else {
+      const victim = liv[randInt(rng, liv.length)];
+      const pool = liv.filter((id) => id !== victim);
+      const decoys: number[] = [];
+      for (let d = 0; d < Math.min(4, pool.length); d++) decoys.push(pool[randInt(rng, pool.length)]);
+      events.push({ type: "jump", victim, decoys });
+      remove([victim]);
+    }
+  }
+  return { eliminated, data: { cols: COLS, gridOrder, events } };
+}
+
+function simV3(rng: () => number, game: GameType, alive: number[], survivors: number): { eliminated: number[]; data: Record<string, unknown> } {
+  if (alive.length <= survivors) return { eliminated: [], data: {} };
+  switch (game) {
+    case "ROULETTE": { const r = rouletteSim(rng, shuffle(rng, alive), survivors); return { eliminated: r.eliminated, data: r.data }; }
+    case "BOMBS": return bombsSimV3(rng, alive, survivors);
+    default: return rocketsSim(rng, alive, alive.length - survivors);
+  }
+}
+
+/** The three games v3 can stage. Anything else is dropped before planning. */
+const V3_GAMES: GameType[] = ["ROCKETS", "BOMBS", "ROULETTE"];
+
+/** How many tickets reach the final: enough to make it a contest, never more
+ * than the ring can show, and always more than the prizes on offer. */
+export function finalistsV3(ticketCount: number, winners: number): number {
+  const base = ticketCount >= 20 ? FINALISTS : Math.max(2, Math.ceil(ticketCount / 2));
+  return Math.min(ticketCount, Math.max(base, winners + Math.max(1, Math.ceil(winners / 2))));
+}
+
+export function generateShowV3(opts: {
+  digest: string;
+  ticketCount: number;
+  winnersCount: number;
+  games: GameType[];
+  finale?: GameType | null;
+}): Show {
+  const N = opts.ticketCount;
+  if (!Number.isInteger(N) || N < 1) throw new Error(`ticketCount must be >= 1, got ${N}`);
+  const W = Math.max(1, Math.min(opts.winnersCount, N));
+  const rng = makeRng(opts.digest);
+
+  const chosen = [...new Set(opts.games)].filter((g) => V3_GAMES.includes(g));
+  const games: GameType[] = chosen.length ? chosen : V3_GAMES.slice();
+  const wanted = opts.finale && games.includes(opts.finale) ? opts.finale : games[games.length - 1];
+  const finalists = finalistsV3(N, W);
+  // A ring with dozens of slots is unreadable: big finals fly instead.
+  const finale: GameType = wanted === "ROULETTE" && finalists > MAX_RING ? "ROCKETS" : wanted;
+
+  // Warm-up games share the cut down to the finalists; a game with nothing to
+  // cut is skipped instead of being shown empty.
+  const toCut = N - finalists;
+  const warmups = games.filter((g) => g !== wanted).slice(0, toCut);
+  const stages: ShowStage[] = [];
+  let alive = Array.from({ length: N }, (_, i) => i);
+  let left = toCut;
+
+  const play = (game: GameType, isFinale: boolean, survivors: number) => {
+    const aliveBefore = alive.slice();
+    const { eliminated, data } = simV3(rng, game, aliveBefore, survivors);
+    const gone = new Set(eliminated);
+    alive = alive.filter((i) => !gone.has(i));
+    stages.push({ game, isFinale, eliminated, aliveBefore, data });
+  };
+
+  warmups.forEach((game, i) => {
+    const take = Math.ceil(left / (warmups.length - i));
+    left -= take;
+    play(game, false, alive.length - take);
+  });
+  // With no warm-up games selected the final does the whole job.
+  play(finale, true, W);
+
+  return { ticketCount: N, winnersCount: W, winners: shuffle(rng, alive), stages };
+}
+
+/** Run the algorithm version a raffle was drawn with. */
+export function generateShowFor(version: number | null | undefined, opts: Parameters<typeof generateShowV3>[0]): Show {
+  if (version === 3) return generateShowV3(opts);
+  if (version === 2) return generateShowV2(opts);
+  return generateShow(opts);
+}
+
+/** Version stamped on new raffles. */
+export const SHOW_VERSION = 3;

@@ -1,345 +1,317 @@
 // Transactional email via Resend. Branded to match qori.cc (white, clean,
-// emerald accent). The API key is read from env (never committed).
+// emerald accent, no emojis). The API key is read from env, never committed.
+import { escapeHtml } from "./html";
+import { makeScopedToken } from "./emailToken";
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY ?? "";
+const RESEND_URL = process.env.RESEND_URL ?? "https://api.resend.com"; // overridable for local tests
 const EMAIL_FROM = process.env.EMAIL_FROM ?? "qori <no-reply@qori.cc>";
 const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
 
-/** Low-level send. Resolves false (and logs) if not configured or on error. */
-export async function sendEmail(opts: { to: string; subject: string; html: string }): Promise<boolean> {
-  if (!RESEND_API_KEY) {
-    console.warn("RESEND_API_KEY no configurada; email omitido:", opts.subject);
-    return false;
-  }
-  try {
-    const res = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { authorization: `Bearer ${RESEND_API_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ from: EMAIL_FROM, to: opts.to, subject: opts.subject, html: opts.html }),
-    });
-    if (!res.ok) {
-      console.error("Resend error", res.status, await res.text().catch(() => ""));
-      return false;
+export interface Mail { subject: string; html: string; }
+export interface Outgoing extends Mail { to: string; headers?: Record<string, string>; }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** POST to Resend, waiting and retrying when it says slow down or hiccups. */
+async function post(path: string, body: unknown): Promise<boolean> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await fetch(`${RESEND_URL}${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${RESEND_API_KEY}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.ok) return true;
+      const text = await res.text().catch(() => "");
+      if (res.status !== 429 && res.status < 500) { console.error("Resend rechazó el correo", res.status, text.slice(0, 300)); return false; }
+    } catch (e) {
+      console.error("Resend no respondió:", (e as Error).message);
     }
-    return true;
-  } catch (e) {
-    console.error("Resend fetch failed", e);
-    return false;
+    await sleep(700 * 2 ** attempt);
   }
+  return false;
 }
 
-/** Branded HTML shell. `cta` is optional { label, url }. */
-function template(opts: { heading: string; body: string; cta?: { label: string; url: string }; footnote?: string }): string {
-  const btn = opts.cta
-    ? `<tr><td style="padding:8px 0 4px">
-         <a href="${opts.cta.url}" style="display:inline-block;background:#0f172a;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 24px;border-radius:12px">${opts.cta.label}</a>
-       </td></tr>`
+/** Send one email. Never throws; resolves false when it couldn't be sent. */
+export async function sendEmail(mail: Outgoing): Promise<boolean> {
+  if (!RESEND_API_KEY) { console.warn("RESEND_API_KEY no configurada; email omitido:", mail.subject); return false; }
+  return post("/emails", { from: EMAIL_FROM, ...mail });
+}
+
+/**
+ * Send many emails using Resend's batch endpoint (100 per request), paced to
+ * stay under its rate limit. Returns how many were accepted.
+ */
+export async function sendBatch(mails: Outgoing[]): Promise<number> {
+  if (!mails.length) return 0;
+  if (!RESEND_API_KEY) { console.warn(`RESEND_API_KEY no configurada; ${mails.length} emails omitidos:`, mails[0].subject); return 0; }
+  let sent = 0;
+  for (let i = 0; i < mails.length; i += 100) {
+    const chunk = mails.slice(i, i + 100);
+    if (await post("/emails/batch", chunk.map((m) => ({ from: EMAIL_FROM, ...m })))) sent += chunk.length;
+    if (i + 100 < mails.length) await sleep(600);
+  }
+  return sent;
+}
+
+/** Address a promotional email to a user, with a working one-click opt-out
+ * (Gmail and Yahoo require it for bulk mail; people deserve it anyway). */
+export async function promoTo(user: { id: string; email: string }, mail: Mail): Promise<Outgoing> {
+  const token = await makeScopedToken(user.id, "unsub", 365 * 24 * 3600 * 1000);
+  const url = `${WEB_ORIGIN}/api/email/unsubscribe?token=${encodeURIComponent(token)}`;
+  return {
+    to: user.email,
+    subject: mail.subject,
+    html: mail.html.replace("<!--unsub-->", `<br><a href="${url}" style="color:#94a3b8">No quiero recibir avisos de nuevos sorteos</a>`),
+    headers: { "List-Unsubscribe": `<${url}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
+  };
+}
+
+// ------------------------------------------------------------------ templates
+
+const INK = "#0b1f1a", MUTED = "#5b6b66", GREEN = "#047857";
+const e = escapeHtml;
+const usd = (cents: number) => `USD ${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: cents % 100 ? 2 : 0, maximumFractionDigits: 2 })}`;
+/** "vie 27 dic, 7:00 p. m." in Peru time, always labelled as such by callers. */
+export const limaDate = (d: Date) => new Intl.DateTimeFormat("es-PE", { timeZone: "America/Lima", weekday: "long", day: "numeric", month: "long", hour: "numeric", minute: "2-digit", hour12: true }).format(d);
+
+/** Branded HTML shell. `body` is trusted HTML: escape user data before it. */
+function template(o: { heading: string; body: string; cta?: { label: string; url: string }; footnote?: string; preheader?: string }): string {
+  const cta = o.cta
+    ? `<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:22px"><tr><td style="background:${GREEN};border-radius:12px"><a href="${o.cta.url}" style="display:inline-block;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;padding:13px 26px">${o.cta.label}</a></td></tr></table>`
     : "";
-  const foot = opts.footnote ? `<p style="margin:16px 0 0;font-size:13px;color:#94a3b8">${opts.footnote}</p>` : "";
-  return `<!doctype html><html lang="es"><body style="margin:0;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;padding:32px 16px">
+  const foot = o.footnote ? `<p style="margin:18px 0 0;font-size:13px;color:#8a9994;line-height:1.5">${o.footnote}</p>` : "";
+  const pre = o.preheader ? `<div style="display:none;max-height:0;overflow:hidden;opacity:0">${o.preheader}</div>` : "";
+  return `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"></head><body style="margin:0;background:#f4f7f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">${pre}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f7f5;padding:28px 14px">
     <tr><td align="center">
-      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;overflow:hidden">
-        <tr><td style="padding:28px 32px 8px">
-          <div style="font-size:22px;font-weight:800;color:#0f172a;letter-spacing:-.5px">
-            <img src="${WEB_ORIGIN}/logo.png" width="24" height="24" alt="" style="vertical-align:middle;margin-right:8px" />qori
-          </div>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border:1px solid #e1e9e5;border-radius:20px">
+        <tr><td style="padding:26px 30px 0">
+          <a href="${WEB_ORIGIN}" style="text-decoration:none;font-size:21px;font-weight:800;color:${INK};letter-spacing:-.4px"><img src="${WEB_ORIGIN}/logo.png" width="26" height="26" alt="" style="vertical-align:-6px;margin-right:8px;border:0">qori</a>
         </td></tr>
-        <tr><td style="padding:8px 32px 28px">
-          <h1 style="margin:16px 0 8px;font-size:24px;color:#0f172a;font-weight:700">${opts.heading}</h1>
-          <div style="font-size:15px;color:#475569;line-height:1.6">${opts.body}</div>
-          <table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:20px">${btn}</table>
-          ${foot}
+        <tr><td style="padding:10px 30px 30px">
+          <h1 style="margin:16px 0 10px;font-size:24px;line-height:1.25;color:${INK};font-weight:800;letter-spacing:-.4px">${o.heading}</h1>
+          <div style="font-size:15px;color:${MUTED};line-height:1.6">${o.body}</div>
+          ${cta}${foot}
         </td></tr>
       </table>
-      <p style="max-width:520px;margin:20px auto 0;font-size:12px;color:#94a3b8;text-align:center">
-        Sorteos de productos transparentes y verificables. Juega con responsabilidad. Solo mayores de 18 años.<br>
-        <a href="${WEB_ORIGIN}" style="color:#94a3b8">qori.cc</a> · ¿Dudas? <a href="mailto:support@qori.cc" style="color:#94a3b8">support@qori.cc</a>
+      <p style="max-width:520px;margin:18px auto 0;font-size:12px;color:#94a3b8;text-align:center;line-height:1.6">
+        Sorteos en vivo que puedes comprobar tú mismo. Juega con responsabilidad.<br>
+        <a href="${WEB_ORIGIN}" style="color:#94a3b8">qori.cc</a> · ¿Dudas? <a href="mailto:support@qori.cc" style="color:#94a3b8">support@qori.cc</a><!--unsub-->
       </p>
     </td></tr>
   </table></body></html>`;
 }
 
-export function verificationEmail(link: string): { subject: string; html: string } {
+const chips = (nums: number[], prefix = "#") => {
+  const shown = nums.slice(0, 40);
+  return `<div style="margin-top:12px">${shown.map((n) => `<span style="display:inline-block;background:#eef5f1;border-radius:8px;padding:5px 11px;margin:3px;font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:700;color:${INK}">${prefix}${n}</span>`).join("")}${nums.length > shown.length ? `<span style="font-size:13px"> y ${nums.length - shown.length} más</span>` : ""}</div>`;
+};
+const box = (html: string) => `<div style="margin:18px 0;padding:16px;border:1px solid #d5e8de;border-radius:14px;background:#f3faf6">${html}</div>`;
+
+// ---- account
+
+export function verificationEmail(link: string): Mail {
   return {
     subject: "Verifica tu correo en qori",
     html: template({
       heading: "Confirma tu correo",
-      body: "¡Bienvenido a qori! Confirma tu correo para asegurar tu cuenta y poder cobrar si ganas.",
+      body: "Bienvenido a qori. Confirma tu correo para asegurar tu cuenta y poder cobrar si ganas.",
       cta: { label: "Verificar mi correo", url: link },
       footnote: "Si no creaste esta cuenta, puedes ignorar este mensaje.",
     }),
   };
 }
 
-export function verificationCodeEmail(code: string): { subject: string; html: string } {
-  const boxed = `<div style="margin:20px 0;text-align:center">
-    <span style="display:inline-block;font-size:34px;font-weight:800;letter-spacing:10px;color:#0f172a;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:14px;padding:14px 22px">${code}</span>
-  </div>`;
+export function verificationCodeEmail(code: string): Mail {
   return {
-    subject: `${code} es tu código de verificación · qori`,
+    subject: `${code} es tu código de qori`,
     html: template({
       heading: "Tu código de verificación",
-      body: `Ingresa este código para crear tu cuenta en qori. Vence en 15 minutos.${boxed}`,
-      footnote: "Si no estás creando una cuenta, ignora este mensaje.",
+      preheader: `Tu código es ${code}. Vence en 15 minutos.`,
+      body: `Ingresa este código para crear tu cuenta. Vence en 15 minutos.
+        <div style="margin:22px 0 6px;text-align:center"><span style="display:inline-block;font-size:34px;font-weight:800;letter-spacing:10px;color:${INK};background:#eef5f1;border:1px solid #d5e8de;border-radius:14px;padding:14px 14px 14px 24px">${code}</span></div>`,
+      footnote: "Nadie de qori te pedirá este código. Si no estás creando una cuenta, ignora este mensaje.",
     }),
   };
 }
 
-export function passwordResetEmail(link: string): { subject: string; html: string } {
+export function passwordResetEmail(link: string): Mail {
   return {
-    subject: "Restablece tu contraseña · qori",
+    subject: "Elige una nueva contraseña en qori",
     html: template({
-      heading: "Restablece tu contraseña",
-      body: "Recibimos un pedido para cambiar la contraseña de tu cuenta qori. Haz clic en el botón para elegir una nueva. El enlace vence en 30 minutos.",
+      heading: "Elige una nueva contraseña",
+      body: "Recibimos un pedido para cambiar la contraseña de tu cuenta. El enlace vence en 30 minutos y solo sirve una vez.",
       cta: { label: "Elegir nueva contraseña", url: link },
-      footnote: "Si no pediste este cambio, ignora este mensaje: tu contraseña seguirá siendo la misma.",
+      footnote: "Si no lo pediste, ignora este mensaje: tu contraseña sigue siendo la misma.",
     }),
   };
 }
 
-export function topupApprovedEmail(lingotes: number, amountUsd: number): { subject: string; html: string } {
+export function passwordChangedEmail(): Mail {
   return {
-    subject: "Recarga confirmada",
+    subject: "Cambiaste tu contraseña de qori",
     html: template({
-      heading: "Tu recarga fue confirmada",
-      body: `Acreditamos <strong>${lingotes} lingotes</strong> a tu cuenta (US$ ${(amountUsd / 100).toFixed(2)}). Ya puedes participar en los sorteos.`,
+      heading: "Tu contraseña cambió",
+      body: "La contraseña de tu cuenta se acaba de cambiar y cerramos tu sesión en los demás dispositivos.",
+      footnote: `Si no fuiste tú, <a href="${WEB_ORIGIN}/recuperar" style="color:${GREEN}">recupera tu cuenta ahora</a> y escríbenos a support@qori.cc.`,
+    }),
+  };
+}
+
+export function topupApprovedEmail(lingotes: number, amountUsd: number): Mail {
+  return {
+    subject: `Recarga confirmada: ${lingotes} lingotes`,
+    html: template({
+      heading: "Tu recarga ya está en tu saldo",
+      body: `Acreditamos <strong style="color:${INK}">${lingotes} lingotes</strong> (${usd(amountUsd)}). Ya puedes usarlos en cualquier sorteo.`,
+      cta: { label: "Ver sorteos abiertos", url: `${WEB_ORIGIN}/sorteos` },
+      footnote: `Tu recibo está en <a href="${WEB_ORIGIN}/cuenta" style="color:${GREEN}">tu cuenta</a>, en Recargas.`,
+    }),
+  };
+}
+
+// ---- raffles the user is in
+
+export function purchaseEmail(r: { title: string; numbers: number[]; slug: string; kind: string; closesAt: Date | null }): Mail {
+  const n = r.numbers.length, bingo = r.kind === "BINGO";
+  const what = bingo ? (n === 1 ? "tarjeta" : "tarjetas") : n === 1 ? "ticket" : "tickets";
+  return {
+    subject: `Ya participas: ${r.title}`,
+    html: template({
+      heading: "Ya estás participando",
+      body: `Tienes ${n} ${what} en <strong style="color:${INK}">${e(r.title)}</strong>.${r.closesAt ? ` Se sortea en vivo el <strong style="color:${INK}">${limaDate(r.closesAt)}</strong> (hora Perú).` : ""}${chips(r.numbers, bingo ? "Tarjeta " : "#")}${bingo ? `<p style="margin:14px 0 0">Tus números se eligieron al azar. Si quieres, puedes cambiarlos hasta 5 minutos antes del sorteo.</p>` : ""}`,
+      cta: { label: bingo ? "Ver mis tarjetas" : "Ver el sorteo", url: `${WEB_ORIGIN}/sorteos/${r.slug}` },
+      footnote: "Te avisaremos por correo antes de que empiece.",
+    }),
+  };
+}
+
+export function closingSoonEmail(r: { title: string; slug: string; closesAt: Date | null }, minutesLeft: number): Mail {
+  const left = minutesLeft >= 50 ? "una hora" : `${Math.max(5, Math.round(minutesLeft / 5) * 5)} minutos`;
+  return {
+    subject: `Falta${left === "una hora" ? "" : "n"} ${left}: ${r.title}`,
+    html: template({
+      heading: `Tu sorteo empieza en ${left}`,
+      body: `<strong style="color:${INK}">${e(r.title)}</strong> se sortea en vivo${r.closesAt ? ` a las <strong style="color:${INK}">${new Intl.DateTimeFormat("es-PE", { timeZone: "America/Lima", hour: "numeric", minute: "2-digit", hour12: true }).format(r.closesAt)}</strong> (hora Perú)` : ""}. Ten la página a mano para verlo en directo.`,
+      cta: { label: "Ver el sorteo", url: `${WEB_ORIGIN}/sorteos/${r.slug}` },
+    }),
+  };
+}
+
+export function startingSoonEmail(r: { title: string; slug: string }): Mail {
+  return {
+    subject: `Empieza en minutos: ${r.title}`,
+    html: template({
+      heading: "Tu sorteo empieza en unos minutos",
+      body: `Entra a <strong style="color:${INK}">${e(r.title)}</strong> y deja la página abierta: el show arranca solo, al mismo tiempo para todos.`,
+      cta: { label: "Entrar ahora", url: `${WEB_ORIGIN}/sorteos/${r.slug}` },
+    }),
+  };
+}
+
+/** Not a winner: how close they got, which anyone can check in the replay. */
+export function resultsEmail(r: { title: string; slug: string; kind: string; winners: string[]; close: string }): Mail {
+  const many = r.winners.length > 1;
+  const names = r.winners.slice(0, 5).map((w) => `<strong style="color:${INK}">${e(w)}</strong>`).join(", ") + (r.winners.length > 5 ? ` y ${r.winners.length - 5} más` : "");
+  return {
+    subject: `Resultado de ${r.title}`,
+    html: template({
+      heading: "Esta vez no fue",
+      body: `<strong style="color:${INK}">${e(r.title)}</strong> ya tiene ${many ? "ganadores" : "ganador"}: ${names}. ${r.close} Puedes ver la repetición y comprobar el resultado tú mismo.`,
+      cta: { label: "Ver la repetición", url: r.kind === "BINGO" ? `${WEB_ORIGIN}/bingo/${r.slug}` : `${WEB_ORIGIN}/sorteos/${r.slug}/show` },
+      footnote: "Gracias por participar.",
+    }),
+  };
+}
+
+/** You won: what, how much, and how to claim it safely. */
+export function prizeClaimEmail(r: { title: string; slug: string; detail: string; valueCents: number; codes: string[] }): Mail {
+  const plural = r.codes.length > 1;
+  return {
+    subject: `Ganaste: ${r.title}`,
+    html: template({
+      heading: "Ganaste. Reclama tu premio",
+      preheader: `Tu premio de ${r.title} te está esperando.`,
+      body: `${e(r.detail)} ganó <strong style="color:${INK}">${e(r.title)}</strong>${r.valueCents > 0 ? `, valorado en <strong style="color:${INK}">${usd(r.valueCents)}</strong>` : ""}. Felicidades.
+        <p style="margin:14px 0 0">Para cobrarlo, escribe por <strong style="color:${INK}">Discord</strong> a <strong style="color:${INK}">@shoko_cc</strong> y entrégale ${plural ? "tus códigos" : "tu código"}:</p>
+        ${box(r.codes.map((c) => `<div style="text-align:center;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:25px;font-weight:800;color:${GREEN};letter-spacing:.06em;padding:4px 0">${c}</div>`).join(""))}
+        <div style="padding:12px 14px;border-radius:12px;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;font-size:14px"><strong>No compartas ${plural ? "estos códigos" : "este código"}.</strong> Solo dáselo a @shoko_cc. Quien lo tenga podría intentar cobrar por ti, y nadie de qori te lo pedirá por otro medio.</div>`,
+      cta: { label: "Ver mi premio", url: `${WEB_ORIGIN}/cuenta?tab=premios` },
+      footnote: "También lo encuentras siempre en tu cuenta, en Mis premios.",
+    }),
+  };
+}
+
+/** The raffle didn't reach its minimum: refund confirmed + what's open now. */
+export function raffleCancelledEmail(r: { title: string; refunded: number; sold: number; min: number; kind: string; open: { title: string; slug: string; free: boolean }[] }): Mail {
+  const unit = r.kind === "BINGO" ? "tarjetas" : "tickets";
+  const list = r.open.slice(0, 3).map((o) => `<li style="margin:7px 0"><a href="${WEB_ORIGIN}/sorteos/${o.slug}" style="color:${GREEN};font-weight:700;text-decoration:none">${e(o.title)}</a>${o.free ? " (gratis)" : ""}</li>`).join("");
+  return {
+    subject: r.refunded > 0 ? `${r.title} se canceló y te devolvimos tus lingotes` : `${r.title} se canceló`,
+    html: template({
+      heading: r.refunded > 0 ? "Te devolvimos tus lingotes" : "El sorteo se canceló",
+      body: `<strong style="color:${INK}">${e(r.title)}</strong> necesitaba ${r.min} ${unit} y llegó a ${r.sold}, así que no se pudo realizar.${r.refunded > 0 ? ` Los <strong style="color:${INK}">${r.refunded} lingotes</strong> que usaste ya están de vuelta en tu saldo.` : " Tu participación era gratis, así que no perdiste nada."}${list ? `<p style="margin:16px 0 0">Ahora mismo están abiertos:</p><ul style="padding-left:18px;margin:8px 0 0">${list}</ul>` : ""}`,
       cta: { label: "Ver sorteos", url: `${WEB_ORIGIN}/sorteos` },
     }),
   };
 }
 
-export function purchaseEmail(raffleTitle: string, numbers: number[], slug: string): { subject: string; html: string } {
-  const chips = numbers
-    .map((n) => `<span style="display:inline-block;background:#f1f5f9;border-radius:8px;padding:4px 10px;margin:3px;font-family:monospace;font-weight:700;color:#0f172a">#${n}</span>`)
-    .join("");
-  return {
-    subject: `Tickets confirmados · ${raffleTitle}`,
-    html: template({
-      heading: "¡Ya estás participando!",
-      body: `Compraste ${numbers.length} ${numbers.length === 1 ? "ticket" : "tickets"} de <strong>${raffleTitle}</strong>. ${numbers.length === 1 ? "Tu número:" : "Tus números:"}<div style="margin-top:12px">${chips}</div>`,
-      cta: { label: "Ver el sorteo", url: `${WEB_ORIGIN}/sorteos/${slug}` },
-    }),
-  };
-}
+// ---- promotional (always sent through promoTo, which adds the opt-out)
 
-export function closingSoonEmail(raffleTitle: string, slug: string): { subject: string; html: string } {
-  return {
-    subject: `Se sortea pronto: ${raffleTitle}`,
-    html: template({
-      heading: "Tu sorteo está por comenzar",
-      body: `El sorteo de <strong>${raffleTitle}</strong> se realizará muy pronto. Prepárate para verlo en vivo: el show revela al ganador etapa por etapa.`,
-      cta: { label: "Ver el sorteo", url: `${WEB_ORIGIN}/sorteos/${slug}` },
-    }),
-  };
-}
-
-export function startingSoonEmail(raffleTitle: string, slug: string): { subject: string; html: string } {
-  return {
-    subject: `Empieza en minutos: ${raffleTitle}`,
-    html: template({
-      heading: "Tu sorteo empieza en unos minutos",
-      body: `El sorteo de <strong>${raffleTitle}</strong> comienza muy pronto. Entra ahora y déjalo abierto: cuando arranque, el show se reproduce en vivo y sincronizado para todos.`,
-      cta: { label: "Ir al sorteo", url: `${WEB_ORIGIN}/sorteos/${slug}` },
-    }),
-  };
-}
-
-export function drawLiveEmail(raffleTitle: string, slug: string): { subject: string; html: string } {
-  return {
-    subject: `EN VIVO ahora: se sortea ${raffleTitle}`,
-    html: template({
-      heading: "¡El sorteo es AHORA!",
-      body: `El sorteo de <strong>${raffleTitle}</strong> está en vivo. Entra a ver el show y descubre al ganador en tiempo real, sincronizado para todos.`,
-      cta: { label: "Ver en vivo", url: `${WEB_ORIGIN}/sorteos/${slug}/show` },
-    }),
-  };
-}
-
-export function resultsEmail(raffleTitle: string, slug: string, winnerNumbers: number[], lugares: number): { subject: string; html: string } {
-  const nums = winnerNumbers.map((n) => "#" + n).join(", ");
-  const cerca =
-    lugares <= 1
-      ? "Tu ticket quedó a un lugar de ganar. De todos los participantes, fuiste quien estuvo más cerca."
-      : `Tu mejor ticket quedó a ${lugares} lugares de ganar.`;
-  return {
-    subject: `Resultado de ${raffleTitle}`,
-    html: template({
-      heading: "Estuviste cerca",
-      body: `El sorteo de <strong>${raffleTitle}</strong> ya tiene ganador: <strong>${nums}</strong>. ${cerca} Puedes comprobarlo tú mismo en la repetición del sorteo. Gracias por participar; ya se vienen nuevos premios.`,
-      cta: { label: "Ver la repetición", url: `${WEB_ORIGIN}/sorteos/${slug}/show` },
-    }),
-  };
-}
-
-export function postponedEmail(raffleTitle: string, slug: string, newDate: string, referralCode: string): { subject: string; html: string } {
-  return {
-    subject: `El sorteo de ${raffleTitle} se postergó 24 h`,
-    html: template({
-      heading: "Se postergó 24 horas",
-      body: `El sorteo de <strong>${raffleTitle}</strong> aún no alcanza el mínimo de tickets, así que lo postergamos 24 h (nueva fecha: <strong>${newDate}</strong>). ¡Ayúdanos a llenarlo! Invita con tu código <strong>${referralCode}</strong> y gana 10 lingotes cuando tu referido haga su primera compra.`,
-      cta: { label: "Ver el sorteo", url: `${WEB_ORIGIN}/sorteos/${slug}` },
-    }),
-  };
-}
-
-// Promo "duplica tus tickets" (2x). Do NOT mention the later growing curve.
-export function promoDuplicaEmail(): { subject: string; html: string } {
-  const raffles = [
-    { title: "Sorteo GTA 6 Ultimate Edition", slug: "primer-sorteo-gta-6-ultimate-edition" },
-    { title: "Sorteo PS5 (setiembre)", slug: "ps5-setiembre" },
-  ];
-  const list = raffles.map((r) => `<li style="margin:6px 0"><a href="${WEB_ORIGIN}/sorteos/${r.slug}" style="color:#059669;font-weight:600;text-decoration:none">${r.title}</a></li>`).join("");
-  return {
-    subject: "Duplica tus tickets: recibe el DOBLE de lingotes (solo hasta el viernes)",
-    html: template({
-      heading: "Duplica tus tickets",
-      body:
-        `Gracias a todos los que están comprando tickets. Por tiempo limitado <strong>duplicamos todos los lingotes que recargues</strong>: recibes el <strong>DOBLE</strong>, así que puedes comprar el doble de tickets.` +
-        `<br><br><strong>Solo hasta el viernes 4 de setiembre, 23:59.</strong>` +
-        `<br><br>Aprovecha para anotarte a los sorteos activos:` +
-        `<ul style="padding-left:18px;margin:8px 0">${list}</ul>` +
-        `¿Aún no has comprado? Recarga ahora y llévate el doble de lingotes.`,
-      cta: { label: "Recargar y participar", url: `${WEB_ORIGIN}/recargar` },
-      footnote: "Promo por tiempo limitado. Juega con responsabilidad. Solo mayores de 18 años.",
-    }),
-  };
-}
-
-/** Owner review of a manual Yape top-up: screenshot + amounts + accept/reject. */
-export function yapeReviewEmail(o: {
-  nickname: string | null; email: string | null; amountUsd: number; amountPen: number;
-  proofUrl: string; acceptUrl: string; rejectUrl: string; adminUrl: string;
-}): { subject: string; html: string } {
-  const usd = (o.amountUsd / 100).toFixed(2);
-  const pen = (o.amountPen / 100).toFixed(2);
-  const row = (k: string, v: string) => `<tr><td style="padding:4px 0;color:#94a3b8;font-size:13px">${k}</td><td style="padding:4px 0;text-align:right;font-weight:700;color:#0f172a;font-size:14px">${v}</td></tr>`;
-  return {
-    subject: `Recarga Yape por validar: S/ ${pen} · ${o.nickname ?? "usuario"}`,
-    html: template({
-      heading: "Recarga Yape por validar",
-      body:
-        `Un usuario dice haber pagado por Yape. Revisa la captura, verifica que <strong>el monto coincide</strong> y que la transferencia realmente llegó a tu Yape, y luego apruébala o recházala.` +
-        `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:16px 0;border:1px solid #e2e8f0;border-radius:12px;padding:12px">` +
-        row("Usuario", o.nickname ?? "sin nombre") +
-        row("Correo", o.email ?? "-") +
-        row("Debía pagar", `S/ ${pen}`) +
-        row("Equivale a", `$ ${usd}`) +
-        `</table>` +
-        `<a href="${o.proofUrl}" style="text-decoration:none"><img src="${o.proofUrl}" alt="Captura del pago" style="width:100%;max-width:456px;border-radius:12px;border:1px solid #e2e8f0;display:block" /></a>` +
-        `<p style="margin:10px 0 0;font-size:12px;color:#94a3b8">Si no ves la imagen, activa "mostrar imágenes" o <a href="${o.proofUrl}" style="color:#059669">ábrela aquí</a>.</p>` +
-        `<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:18px"><tr>` +
-        `<td style="padding-right:8px"><a href="${o.acceptUrl}" style="display:inline-block;background:#059669;color:#fff;text-decoration:none;font-weight:700;font-size:15px;padding:12px 26px;border-radius:12px">Aprobar y acreditar</a></td>` +
-        `<td><a href="${o.rejectUrl}" style="display:inline-block;background:#fee2e2;color:#b91c1c;text-decoration:none;font-weight:700;font-size:15px;padding:12px 26px;border-radius:12px">Rechazar</a></td>` +
-        `</tr></table>`,
-      footnote: `También puedes revisarlo en el <a href="${o.adminUrl}" style="color:#059669;font-weight:600">panel de admin</a>. Aprobar acredita los lingotes al instante.`,
-    }),
-  };
-}
-
-/** Promo for an upcoming raffle/bingo, built from the raffle's own data. */
 export function raffleEventPromoEmail(r: {
-  slug: string; title: string; kind: string; ticketPrice: number; totalTickets: number;
+  slug: string; title: string; kind: string; ticketPrice: number; totalTickets: number; minTickets: number;
   prizeValue: number; closesAt: Date | null; image: string | null; paidOnly: boolean;
-}): { subject: string; html: string } {
-  const url = `${WEB_ORIGIN}/sorteos/${r.slug}`;
-  const bingo = r.kind === "BINGO";
+}): Mail {
+  const bingo = r.kind === "BINGO", free = r.ticketPrice === 0;
   const unit = bingo ? "tarjeta" : "ticket";
-  const when = r.closesAt
-    ? new Intl.DateTimeFormat("es-PE", { timeZone: "America/Lima", weekday: "long", day: "numeric", month: "long", hour: "numeric", minute: "2-digit", hour12: true }).format(r.closesAt)
-    : null;
-  const prize = `$${(r.prizeValue / 100).toFixed(0)} USD`;
-  const priceUsd = (r.ticketPrice / 10).toFixed(r.ticketPrice % 10 === 0 ? 0 : 2);
+  const when = r.closesAt ? limaDate(r.closesAt) : null;
+  const prize = r.prizeValue > 0 ? usd(r.prizeValue) : null;
   return {
-    subject: `${bingo ? "Bingo en vivo" : "Sorteo"} por ${prize}${when ? ` · ${when}` : ""}`,
+    subject: `${free ? "Gratis: " : ""}${r.title}${prize && !r.title.includes(String(r.prizeValue / 100)) ? ` (${prize})` : ""}`,
     html: template({
-      heading: bingo ? `Bingo en vivo por ${prize}` : `Sorteo por ${prize}`,
+      heading: e(r.title),
+      preheader: `${prize ? `Premio de ${prize}. ` : ""}${when ? `En vivo el ${when}, hora Perú.` : ""}`,
       body:
-        (r.image ? `<img src="${r.image}" width="456" alt="${r.title}" style="width:100%;max-width:456px;border-radius:12px;display:block;margin:0 0 18px" />` : "") +
-        `Juega <strong>${r.title}</strong>${when ? ` el <strong>${when}</strong> (hora Perú)` : ""}.` +
-        `<br><br>Cada ${unit} cuesta <strong>${r.ticketPrice} lingotes ($${priceUsd})</strong> y solo hay <strong>${r.totalTickets} ${unit}s</strong>.` +
-        (bingo
-          ? ` Elige tus números, entra a la sala en vivo y escucha cómo se canta cada bola: gana quien complete primero su cartón. El resultado es público y verificable.`
-          : ` El sorteo se hace en vivo y el resultado es público y verificable.`) +
-        (r.paidOnly
-          ? `<br><br><strong>Exclusivo para Suertudos:</strong> participan quienes han recargado lingotes con dinero real. ¿Aún no lo eres? Recarga desde $1 con PayPal o cripto y entra.`
-          : ""),
-      cta: { label: bingo ? "Comprar mis tarjetas" : "Comprar mis tickets", url },
-      footnote: `Cupos limitados: cuando se acaban las ${unit}s, se acaban.`,
+        (r.image ? `<a href="${WEB_ORIGIN}/sorteos/${r.slug}"><img src="${r.image}" width="460" alt="" style="width:100%;max-width:460px;border-radius:14px;display:block;margin:0 0 18px;border:0"></a>` : "") +
+        `${prize ? `Premio valorado en <strong style="color:${INK}">${prize}</strong>. ` : ""}${when ? `Se sortea en vivo el <strong style="color:${INK}">${when}</strong> (hora Perú). ` : ""}` +
+        `${free ? `Participar es <strong style="color:${INK}">gratis</strong>` : `Cada ${unit} cuesta <strong style="color:${INK}">${r.ticketPrice} lingotes</strong> (${usd(r.ticketPrice * 10)})`} y hay ${r.totalTickets} ${unit}s.` +
+        (bingo ? ` Es un bingo en vivo: elige tus números y gana quien llene primero su tarjeta.` : ` El show elimina tickets hasta que queda el ganador.`) +
+        (r.paidOnly ? `<p style="margin:14px 0 0"><strong style="color:${INK}">Exclusivo para Suertudos:</strong> participan quienes han recargado al menos una vez, desde USD 1.</p>` : ""),
+      cta: { label: free ? "Participar gratis" : `Comprar mi ${unit}`, url: `${WEB_ORIGIN}/sorteos/${r.slug}` },
+      footnote: "El resultado se puede comprobar: publicamos todos los datos al terminar.",
     }),
   };
 }
 
-/** Raffle cancelled (min not reached): refund confirmation + upcoming raffles. */
-export function raffleCancelledEmail(raffleTitle: string, freeBingoUrl: string): { subject: string; html: string } {
+/** Free-form announcement written by the admin. */
+export function announcementEmail(a: { subject: string; heading: string; text: string; ctaLabel?: string; ctaUrl?: string; imageUrl?: string }): Mail {
+  const paragraphs = a.text.split(/\n{2,}/).map((p) => `<p style="margin:0 0 14px">${e(p).replace(/\n/g, "<br>")}</p>`).join("");
   return {
-    subject: `${raffleTitle} cancelado: te devolvimos tus lingotes`,
+    subject: a.subject,
     html: template({
-      heading: "Te devolvimos tus lingotes",
-      body:
-        `El sorteo <strong>${raffleTitle}</strong> no alcanzó el mínimo de tickets para poder realizarse, así que lo cancelamos y <strong>reembolsamos íntegros todos tus lingotes</strong> a tu saldo. No perdiste nada.` +
-        `<br><br>Puedes usarlos ahora mismo en estos sorteos:` +
-        `<ul style="padding-left:18px;margin:10px 0">` +
-        `<li style="margin:8px 0"><a href="${freeBingoUrl}" style="color:#059669;font-weight:700;text-decoration:none">Bingo GRATIS de $8</a> — juega hoy mismo, en unas horas.</li>` +
-        `<li style="margin:8px 0"><a href="${WEB_ORIGIN}/sorteos" style="color:#059669;font-weight:700;text-decoration:none">Sorteo de $10</a> — este viernes a la 1:00 p. m.</li>` +
-        `</ul>` +
-        `Entra con tus lingotes reembolsados y sigue participando. ¡Gracias por ser parte de qori!`,
-      cta: { label: "Jugar el bingo gratis", url: freeBingoUrl },
-      footnote: "Tus lingotes ya están de vuelta en tu saldo. Puedes usarlos cuando quieras.",
+      heading: e(a.heading),
+      body: (a.imageUrl ? `<img src="${e(a.imageUrl)}" width="460" alt="" style="width:100%;max-width:460px;border-radius:14px;display:block;margin:0 0 18px;border:0">` : "") + paragraphs,
+      cta: a.ctaLabel && a.ctaUrl ? { label: e(a.ctaLabel), url: e(a.ctaUrl) } : undefined,
     }),
   };
 }
 
-/** Launch promo for the free-to-play bingo. `slug` + hero `imageUrl` injected. */
-export function bingoPromoEmail(slug: string, imageUrl: string): { subject: string; html: string } {
-  const url = `${WEB_ORIGIN}/sorteos/${slug}`;
+/** Owner review of a manual top-up: screenshot + amounts + link to decide. */
+export function yapeReviewEmail(o: { nickname: string | null; email: string | null; amountUsd: number; amountPen: number; proofUrl: string; reviewUrl: string; adminUrl: string }): Mail {
+  const pen = (o.amountPen / 100).toFixed(2);
+  const row = (k: string, v: string) => `<tr><td style="padding:4px 0;color:#8a9994;font-size:13px">${k}</td><td style="padding:4px 0;text-align:right;font-weight:700;color:${INK};font-size:14px">${v}</td></tr>`;
   return {
-    subject: "Te regalamos medio dólar en lingotes para jugar bingo gratis",
+    subject: `Recarga por validar: S/ ${pen} de ${o.nickname ?? "un usuario"}`,
     html: template({
-      heading: "Estrenamos Bingo: juega gratis",
-      body:
-        `<img src="${imageUrl}" width="456" alt="Bingo en qori" style="width:100%;max-width:456px;border-radius:12px;display:block;margin:0 0 18px" />` +
-        `Acabamos de sumar <strong>5 lingotes</strong> a tu cuenta &mdash; <strong>medio dólar</strong> para que juegues sin pagar nada.` +
-        `<br><br>Ya puedes jugar <strong>Bingo</strong> en qori: cartón lleno, en vivo, con la voz cantando cada bola y resultado verificable. Cada cartilla cuesta <strong>5 lingotes (medio dólar)</strong>, así que con tu regalo entras con una cartilla <strong>totalmente gratis</strong>.` +
-        `<br><br>Las cartillas son <strong>limitadas</strong>, así que aprovecha antes de que se agoten.`,
-      cta: { label: "Jugar bingo gratis", url },
-      footnote: "Tus lingotes ya están en tu saldo. Válido mientras haya cartillas disponibles. Juega con responsabilidad. Solo mayores de 18 años.",
-    }),
-  };
-}
-
-export function winnerEmail(raffleTitle: string, ticketNumber: number, slug: string): { subject: string; html: string } {
-  return {
-    subject: `¡Ganaste ${raffleTitle}!`,
-    html: template({
-      heading: "¡Felicidades, ganaste!",
-      body: `Tu ticket <strong>#${ticketNumber}</strong> resultó ganador de <strong>${raffleTitle}</strong>. Te contactaremos para coordinar la entrega. También puedes ver y verificar el sorteo.`,
-      cta: { label: "Ver el resultado", url: `${WEB_ORIGIN}/sorteos/${slug}` },
-    }),
-  };
-}
-
-// Prize claim email: how much they won + how to redeem (Discord @shoko_cc) + the
-// claim code + a strong "do not share" warning.
-export function prizeClaimEmail(raffleTitle: string, ticketNumber: number, prizeValueCents: number, code: string, slug: string): { subject: string; html: string } {
-  const value = prizeValueCents > 0 ? `, valorado en aproximadamente <strong>$${(prizeValueCents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD</strong>` : "";
-  const codeBox = `<div style="margin:20px 0;padding:16px;border:2px dashed #10b981;border-radius:14px;background:#ecfdf5;text-align:center">
-      <div style="font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:#059669">Tu código de canje</div>
-      <div style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:26px;font-weight:800;color:#065f46;letter-spacing:.08em;margin-top:6px">${code}</div>
-    </div>`;
-  return {
-    subject: `Reclama tu premio: ${raffleTitle}`,
-    html: template({
-      heading: "¡Ganaste! Reclama tu premio",
-      body:
-        `Tu ticket <strong>#${ticketNumber}</strong> ganó <strong>${raffleTitle}</strong>${value}.` +
-        `<br><br>Para reclamarlo, escríbeme por <strong>Discord</strong> a <strong>@shoko_cc</strong> y entrégame tu código de canje:` +
-        codeBox +
-        `<div style="margin-top:4px;padding:12px 14px;border-radius:12px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:14px">
-           <strong>Importante:</strong> no compartas este código con nadie. Solo debes darlo por Discord a <strong>@shoko_cc</strong>. Cualquiera con el código podría intentar reclamar tu premio.
-         </div>` +
-        `<p style="margin:16px 0 0;font-size:13px;color:#64748b">Si lo pierdes, siempre puedes volver a verlo en tu cuenta, en "Mis premios".</p>`,
-      cta: { label: "Ver el sorteo", url: `${WEB_ORIGIN}/sorteos/${slug}` },
+      heading: "Recarga por validar",
+      body: `Revisa la captura, comprueba que <strong style="color:${INK}">el monto coincide</strong> y que el dinero llegó a tu cuenta.
+        ${box(`<table role="presentation" width="100%" cellpadding="0" cellspacing="0">${row("Usuario", e(o.nickname ?? "sin nombre"))}${row("Correo", e(o.email ?? "-"))}${row("Debía pagar", `S/ ${pen}`)}${row("Equivale a", usd(o.amountUsd))}</table>`)}
+        <a href="${o.proofUrl}"><img src="${o.proofUrl}" alt="Captura del pago" style="width:100%;max-width:460px;border-radius:12px;border:1px solid #e1e9e5;display:block"></a>`,
+      cta: { label: "Revisar y decidir", url: o.reviewUrl },
+      footnote: `También puedes hacerlo desde el <a href="${o.adminUrl}" style="color:${GREEN}">panel de administración</a>.`,
     }),
   };
 }

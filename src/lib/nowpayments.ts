@@ -2,6 +2,7 @@
 // Charges in USD; the payer picks USDT/BTC/etc. Non-custodial settlement to the
 // merchant wallet configured in the NOWPayments dashboard.
 import crypto from "crypto";
+import { fetchWithTimeout } from "./net";
 
 const API_KEY = process.env.NOWPAYMENTS_API_KEY ?? "";
 const IPN_SECRET = process.env.NOWPAYMENTS_IPN_SECRET ?? "";
@@ -13,7 +14,7 @@ export function nowpaymentsConfigured(): boolean {
 }
 
 export async function createInvoice(t: { topupId: string; amountUsd: number }): Promise<{ id: string; url: string }> {
-  const res = await fetch(`${API}/invoice`, {
+  const res = await fetchWithTimeout(`${API}/invoice`, {
     method: "POST",
     headers: { "x-api-key": API_KEY, "content-type": "application/json" },
     body: JSON.stringify({
@@ -31,15 +32,20 @@ export async function createInvoice(t: { topupId: string; amountUsd: number }): 
   return { id: String(d.id), url: d.invoice_url };
 }
 
-// NOWPayments signs the IPN body with HMAC-SHA512 over the JSON with TOP-LEVEL
-// keys sorted alphabetically (mirrors their ksort + json_encode; JS does not
-// escape slashes, matching JSON_UNESCAPED_SLASHES).
+const sortDeep = (v: unknown): unknown =>
+  Array.isArray(v) ? v.map(sortDeep)
+    : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortDeep((v as Record<string, unknown>)[k])]))
+      : v;
+const sortTop = (v: Record<string, unknown>) => Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]]));
+
+// NOWPayments signs the IPN with HMAC-SHA512 over the JSON with its keys sorted.
+// Their examples disagree on whether nested objects (the `fee` block) are sorted
+// too, so both forms are accepted: each one still needs the shared secret.
 export function verifyIpn(body: any, signature: string | undefined): boolean {
   if (!IPN_SECRET || !signature || !body || typeof body !== "object") return false;
-  const sorted: Record<string, unknown> = {};
-  for (const k of Object.keys(body).sort()) sorted[k] = body[k];
-  const hmac = crypto.createHmac("sha512", IPN_SECRET).update(JSON.stringify(sorted)).digest("hex");
-  const a = Buffer.from(hmac);
-  const b = Buffer.from(signature);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const given = Buffer.from(signature);
+  return [sortTop(body), sortDeep(body)].some((form) => {
+    const want = Buffer.from(crypto.createHmac("sha512", IPN_SECRET).update(JSON.stringify(form)).digest("hex"));
+    return want.length === given.length && crypto.timingSafeEqual(want, given);
+  });
 }

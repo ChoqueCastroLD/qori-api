@@ -2,6 +2,8 @@
 // (PEN); our topups are in USD, so we convert. Docs: flow.cl/docs/api.html
 import crypto from "crypto";
 import { getRates } from "./fx";
+import { fetchWithTimeout } from "./net";
+import type { FeeBreakdown } from "./topups";
 
 const API_KEY = process.env.FLOW_API_KEY ?? "";
 const SECRET = process.env.FLOW_SECRET ?? "";
@@ -45,7 +47,7 @@ export async function createPayment(t: { topupId: string; amountUsd: number; lin
     urlReturn: `${WEB_ORIGIN}/api/flow/return`,
   };
   params.s = sign(params);
-  const res = await fetch(`${API_BASE}/payment/create`, {
+  const res = await fetchWithTimeout(`${API_BASE}/payment/create`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(params).toString(),
@@ -55,14 +57,7 @@ export async function createPayment(t: { topupId: string; amountUsd: number; lin
   return { id: String(d.flowOrder ?? d.token ?? ""), url: `${d.url}?token=${d.token}` };
 }
 
-export interface FlowFee {
-  chargeCurrency: string;
-  grossAmount: number; // minor units (cents)
-  feeAmount: number;
-  netAmount: number;
-}
-
-function breakdownFrom(d: any): FlowFee | undefined {
+function breakdownFrom(d: any): FeeBreakdown | undefined {
   const pd = d.paymentData ?? {};
   const cents = (v: any) => (v == null || v === "" ? undefined : Math.round(Number(v) * 100));
   const gross = cents(pd.amount ?? d.amount);
@@ -76,20 +71,20 @@ function breakdownFrom(d: any): FlowFee | undefined {
 
 // Confirm the real status (never trust the webhook). status 2 = paid. Flow
 // returns its commission + net in paymentData (fee / balance).
-export async function getStatus(token: string): Promise<{ status: number; commerceOrder?: string; breakdown?: FlowFee } | null> {
+export async function getStatus(token: string): Promise<{ status: number; commerceOrder?: string; breakdown?: FeeBreakdown } | null> {
   const params: Record<string, string> = { apiKey: API_KEY, token };
   params.s = sign(params);
-  const res = await fetch(`${API_BASE}/payment/getStatus?${new URLSearchParams(params).toString()}`);
+  const res = await fetchWithTimeout(`${API_BASE}/payment/getStatus?${new URLSearchParams(params).toString()}`);
   if (!res.ok) return null;
   const d = (await res.json()) as any;
   return { status: Number(d.status), commerceOrder: d.commerceOrder, breakdown: breakdownFrom(d) };
 }
 
 // Fetch payment status by our commerceOrder (topupId) - used to backfill fees.
-export async function getStatusByCommerce(commerceId: string): Promise<{ status: number; commerceOrder?: string; breakdown?: FlowFee } | null> {
+export async function getStatusByCommerce(commerceId: string): Promise<{ status: number; commerceOrder?: string; breakdown?: FeeBreakdown } | null> {
   const params: Record<string, string> = { apiKey: API_KEY, commerceId };
   params.s = sign(params);
-  const res = await fetch(`${API_BASE}/payment/getStatusByCommerceId?${new URLSearchParams(params).toString()}`);
+  const res = await fetchWithTimeout(`${API_BASE}/payment/getStatusByCommerceId?${new URLSearchParams(params).toString()}`);
   if (!res.ok) return null;
   const d = (await res.json()) as any;
   return { status: Number(d.status), commerceOrder: d.commerceOrder, breakdown: breakdownFrom(d) };

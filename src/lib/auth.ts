@@ -1,6 +1,10 @@
+import type { User } from "@prisma/client";
 import { db } from "../db";
+import { randomInt } from "./random";
 
-const SESSION_TTL_DAYS = Number(process.env.SESSION_TTL_DAYS ?? 30);
+export const SESSION_TTL_DAYS = Number(process.env.SESSION_TTL_DAYS ?? 30);
+export const SESSION_COOKIE = "qori_session";
+const DAY = 24 * 60 * 60 * 1000;
 
 // --- Passwords (Argon2id via Bun's built-in, no external dep) ---
 
@@ -8,71 +12,68 @@ export function hashPassword(plain: string): Promise<string> {
   return Bun.password.hash(plain, { algorithm: "argon2id" });
 }
 
-export function verifyPassword(plain: string, hash: string): Promise<boolean> {
-  return Bun.password.verify(plain, hash);
+/** Constant work whether or not the account exists, so response time doesn't
+ * reveal which emails are registered. */
+const DUMMY_HASH = Bun.password.hashSync("qori-dummy-password", { algorithm: "argon2id" });
+export async function verifyPassword(plain: string, hash: string | null | undefined): Promise<boolean> {
+  const ok = await Bun.password.verify(plain, hash ?? DUMMY_HASH).catch(() => false);
+  return ok && !!hash;
 }
 
 // --- Opaque session tokens ---
 // The raw token lives only in the user's cookie; we store its sha256 hash.
 
 function randomToken(bytes = 32): string {
-  const buf = new Uint8Array(bytes);
-  crypto.getRandomValues(buf);
-  return [...buf].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString("hex");
 }
 
 export async function sha256Hex(input: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return Buffer.from(digest).toString("hex");
 }
 
-export async function createSession(userId: string, meta?: { userAgent?: string; ip?: string }) {
+export interface RequestMeta { userAgent?: string | null; ip?: string | null; country?: string | null; }
+
+export async function createSession(userId: string, meta: RequestMeta = {}) {
   const token = randomToken();
-  const tokenHash = await sha256Hex(token);
-  const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * DAY);
   await db.session.create({
-    data: { tokenHash, userId, expiresAt, userAgent: meta?.userAgent, ip: meta?.ip },
+    data: { tokenHash: await sha256Hex(token), userId, expiresAt, userAgent: meta.userAgent?.slice(0, 300), ip: meta.ip },
   });
+  await db.user.update({
+    where: { id: userId },
+    data: { lastIp: meta.ip ?? undefined, lastSeenAt: new Date() },
+  }).catch(() => {});
   return { token, expiresAt };
 }
 
-/** Resolve the user for a raw session token, or null if invalid/expired. */
-export async function userFromToken(token: string | undefined) {
-  if (!token) return null;
-  const tokenHash = await sha256Hex(token);
-  const session = await db.session.findUnique({ where: { tokenHash }, include: { user: true } });
+/** Resolve the session for a raw cookie value, or null if invalid/expired. */
+export async function sessionFromToken(token: unknown): Promise<{ id: string; user: User } | null> {
+  if (typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) return null;
+  const session = await db.session.findUnique({ where: { tokenHash: await sha256Hex(token) }, include: { user: true } });
   if (!session) return null;
   if (session.expiresAt < new Date()) {
     await db.session.delete({ where: { id: session.id } }).catch(() => {});
     return null;
   }
-  return session.user;
+  return { id: session.id, user: session.user };
 }
 
-export async function destroySession(token: string | undefined) {
-  if (!token) return;
-  const tokenHash = await sha256Hex(token);
-  await db.session.deleteMany({ where: { tokenHash } });
+export async function destroySession(token: unknown): Promise<void> {
+  if (typeof token !== "string") return;
+  await db.session.deleteMany({ where: { tokenHash: await sha256Hex(token) } });
 }
 
 // --- Referral codes ---
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no ambiguous chars
 
-function randomCode(len = 8): string {
-  const buf = new Uint8Array(len);
-  crypto.getRandomValues(buf);
-  return [...buf].map((b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join("");
-}
-
 /** Generate a referral code guaranteed unique in the DB. */
 export async function uniqueReferralCode(): Promise<string> {
   for (let i = 0; i < 10; i++) {
-    const code = randomCode();
-    const exists = await db.user.findUnique({ where: { referralCode: code } });
-    if (!exists) return code;
+    let code = "";
+    for (let k = 0; k < 8; k++) code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+    if (!(await db.user.findUnique({ where: { referralCode: code }, select: { id: true } }))) return code;
   }
   throw new Error("could not generate a unique referral code");
 }
-
-export const SESSION_COOKIE = "qori_session";

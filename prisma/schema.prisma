@@ -52,6 +52,16 @@ model User {
   username          String?   @unique
   usernameChangedAt DateTime?
 
+  // Opt-out switch for promotional email (new raffles, promos). Transactional
+  // mail (your raffle starts, you won, refund) is always sent.
+  emailAlerts Boolean @default(true)
+
+  // Fraud prevention: where the account was created / last seen, to spot one
+  // person running several accounts on free raffles. Never shown publicly.
+  signupIp   String?
+  lastIp     String?
+  lastSeenAt DateTime?
+
   // Referral graph.
   referralCode     String  @unique
   referredBy       User?   @relation("Referrals", fields: [referredById], references: [id])
@@ -84,10 +94,13 @@ model User {
   activities     Activity[]
   bingoCards     BingoCard[]
   bingoWins      BingoWin[]
+  pushSubs       PushSubscription[]
 
   @@index([referredById])
   @@index([affiliateId])
   @@index([refCode])
+  @@index([signupIp])
+  @@index([lastIp])
 }
 
 // Affiliate = a scan/brand partner with a custom vanity code (qori.cc/?ref=code).
@@ -150,6 +163,7 @@ model Session {
   createdAt DateTime @default(now())
 
   @@index([userId])
+  @@index([expiresAt])
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +180,11 @@ enum LedgerType {
 }
 
 // Append-only. Never UPDATE or DELETE a row here.
+//
+// Two partial unique indexes (see migration 20261224000000_overhaul; Prisma
+// can't express them here) make double-crediting impossible at the DB level:
+//   ledger_topup_once   one TOPUP entry per top-up
+//   ledger_refund_once  one REFUND entry per order
 model LedgerEntry {
   id           String     @id @default(cuid())
   user         User       @relation(fields: [userId], references: [id])
@@ -180,6 +199,7 @@ model LedgerEntry {
   createdAt    DateTime   @default(now())
 
   @@index([userId, createdAt])
+  @@index([refType, refId])
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +253,11 @@ model TopUp {
   confirmedAt   DateTime?
   confirmedBy   User?     @relation("TopUpConfirmedBy", fields: [confirmedById], references: [id])
   confirmedById String?
+
+  // Reconciliation bookkeeping: when we last asked the provider about this
+  // payment and how many times, so abandoned checkouts are polled with backoff.
+  checkedAt DateTime?
+  checks    Int       @default(0)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -315,8 +340,18 @@ model Raffle {
   serverSeed    String? // revealed only after the show ends
   drandRound    BigInt? // fixed at CLOSE
   drandValue    String? // appears exactly at draw time
-  ticketsRoot   String? // merkle root of tickets at CLOSE
+  ticketsRoot   String? // root of the participant list, published at CLOSE
   drawDigest    String? // HMAC(serverSeed, publicEntropy)
+  // Which rule picked the drand round:
+  //   null/1  the round current at closesAt (its value was already public when
+  //           the participant list was sealed)
+  //   2       the FIRST round emitted after frozenAt. The list and its root are
+  //           published before that round exists, so nobody, operator included,
+  //           can adjust the list to a known result.
+  fairVersion   Int?
+  frozenAt      DateTime? // participant list sealed + ticketsRoot published
+  // Public log of admin edits made after opening [{ at, field, from, to }].
+  changeLog     Json?
 
   opensAt        DateTime?
   closesAt       DateTime? // scheduled draw time
@@ -368,7 +403,7 @@ model Order {
   tickets     Ticket[]
   bingoCards  BingoCard[]
 
-  @@index([raffleId])
+  @@index([raffleId, status])
   @@index([userId])
 }
 
@@ -388,7 +423,9 @@ model Ticket {
   win Winner?
 
   @@unique([raffleId, number])
+  @@index([raffleId, ownerId])
   @@index([ownerId])
+  @@index([orderId])
 }
 
 model Winner {
@@ -412,6 +449,7 @@ model Winner {
 
   @@unique([raffleId, position])
   @@index([raffleId])
+  @@index([userId])
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +481,7 @@ model BingoCard {
   @@unique([raffleId, seq])
   @@index([raffleId])
   @@index([ownerId])
+  @@index([orderId])
 }
 
 // Winning card(s) of a bingo draw. On a same-ball tie there are several rows,
@@ -550,4 +589,43 @@ model DrawShow {
   endsAt   DateTime?
 
   createdAt DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Push notifications, settings, admin accountability
+// ---------------------------------------------------------------------------
+
+// A browser that asked to be notified. Works without an account (userId null):
+// a visitor can ask to be told about the next raffle before registering.
+model PushSubscription {
+  id        String    @id @default(cuid())
+  endpoint  String    @unique
+  p256dh    String
+  auth      String
+  user      User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String?
+  failures  Int       @default(0)
+  createdAt DateTime  @default(now())
+  lastOkAt  DateTime?
+
+  @@index([userId])
+}
+
+// Small key/value store for server-generated settings (e.g. the VAPID key pair).
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// Who did what in the admin panel. Append-only.
+model AdminLog {
+  id        String   @id @default(cuid())
+  actor     String // admin email, or "token" for bearer-token calls
+  action    String // e.g. "raffle.draw", "user.set_balance"
+  target    String? // id or slug of the thing acted on
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
 }

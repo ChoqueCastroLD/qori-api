@@ -1,26 +1,21 @@
 import { Elysia, t } from "elysia";
-import { captureOrder } from "../lib/paypal";
-import { creditTopupIfPending } from "../lib/topups";
+import { settleOrder } from "../lib/paypal";
+import { creditPaypal } from "../lib/reconcile";
 
 const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
 
 export const paypal = new Elysia({ name: "paypal" })
-  // PayPal redirects here after approval (?token=<orderId>). We capture + credit.
-  .get(
-    "/paypal/return",
-    async ({ query, set }) => {
-      const orderId = query.token;
-      const go = (r: string) => { set.status = 302; set.headers.location = `${WEB_ORIGIN}/recargar?pp=${r}`; };
-      if (!orderId) return go("failure");
-      try {
-        const cap = await captureOrder(orderId);
-        if (!cap.completed || !cap.topupId) return go("failure");
-        await creditTopupIfPending(cap.topupId, { providerRef: orderId, memoLabel: "Recarga PayPal", breakdown: cap.breakdown });
-        return go("success");
-      } catch (e) {
-        console.error("paypal return error", e);
-        return go("failure");
-      }
-    },
-    { query: t.Object({ token: t.Optional(t.String()), PayerID: t.Optional(t.String()) }) },
-  );
+  // PayPal sends the buyer back here after approving (?token=<orderId>).
+  .get("/paypal/return", async ({ query, set }) => {
+    const go = (r: string) => { set.status = 302; set.headers.location = `${WEB_ORIGIN}/recargar?pp=${r}`; };
+    if (!query.token) return go("failure");
+    try {
+      const s = await settleOrder(query.token);
+      if (s.state === "completed") { await creditPaypal(query.token, s); return go("success"); }
+      return go(s.state === "pending" ? "pending" : "failure");
+    } catch (e) {
+      // The charge may have gone through: reconciliation will pick it up.
+      console.error("paypal return", e);
+      return go("pending");
+    }
+  }, { query: t.Object({ token: t.Optional(t.String({ maxLength: 64, pattern: "^[A-Za-z0-9-]+$" })), PayerID: t.Optional(t.String()) }) });

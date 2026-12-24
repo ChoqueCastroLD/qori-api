@@ -1,55 +1,31 @@
 import { Elysia, t } from "elysia";
+import type { User } from "@prisma/client";
 import { db } from "../db";
 import {
-  createSession,
-  destroySession,
-  hashPassword,
-  sha256Hex,
-  SESSION_COOKIE,
-  uniqueReferralCode,
-  userFromToken,
-  verifyPassword,
+  createSession, destroySession, hashPassword, sessionFromToken, sha256Hex, SESSION_COOKIE, uniqueReferralCode, verifyPassword, type RequestMeta,
 } from "../lib/auth";
-import type { User } from "@prisma/client";
-import { sendEmail, verificationEmail, verificationCodeEmail, passwordResetEmail } from "../lib/email";
+import { sendEmail, verificationEmail, verificationCodeEmail, passwordResetEmail, passwordChangedEmail } from "../lib/email";
 import { makeEmailToken, verifyEmailToken, makeScopedToken, verifyScopedToken, peekTokenUserId } from "../lib/emailToken";
 import { isAllowedEmailDomain } from "../lib/emailDomains";
+import { cleanRef, resolveRef } from "../lib/referrals";
+import { clientCountry, clientIp, fetchWithTimeout } from "../lib/net";
+import { limited, isLimited, resetLimit, LIMITS } from "../lib/rateLimit";
+import { randomDigits } from "../lib/random";
+import { safeNext } from "../lib/redirect";
+import { cleanText, isOffensive } from "../lib/chatFilter";
 
-const codeHashFor = (code: string, email: string) => sha256Hex(`${code}:${email}`);
-
-// Per-email cooldown for password-reset requests (in-memory, single instance).
-const forgotCooldown = new Map<string, number>();
-
-// Naive brute-force guard: max 10 failed logins per email per 15 minutes.
-const loginFails = new Map<string, { count: number; first: number }>();
-const LOGIN_WINDOW_MS = 15 * 60 * 1000;
-function loginBlocked(email: string): boolean {
-  const e = loginFails.get(email);
-  if (!e) return false;
-  if (Date.now() - e.first > LOGIN_WINDOW_MS) { loginFails.delete(email); return false; }
-  return e.count >= 10;
-}
-function recordLoginFail(email: string) {
-  const now = Date.now();
-  const e = loginFails.get(email);
-  if (!e || now - e.first > LOGIN_WINDOW_MS) loginFails.set(email, { count: 1, first: now });
-  else e.count++;
-  if (loginFails.size > 5000) {
-    for (const [k, v] of loginFails) if (now - v.first > LOGIN_WINDOW_MS) loginFails.delete(k);
-  }
-}
-
-/** Fire-and-forget verification email. */
-async function sendVerification(user: { id: string; email: string }) {
-  const token = await makeEmailToken(user.id);
-  const link = `${WEB_ORIGIN}/api/auth/verify-email?token=${encodeURIComponent(token)}`;
-  const { subject, html } = verificationEmail(link);
-  await sendEmail({ to: user.email, subject, html });
-}
-
-const SESSION_TTL_DAYS = Number(process.env.SESSION_TTL_DAYS ?? 30);
 const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "http://localhost:4321";
 const isProd = process.env.NODE_ENV === "production";
+
+const codeHashFor = (code: string, email: string) => sha256Hex(`${code}:${email}`);
+const metaOf = (headers: Headers): RequestMeta => ({ userAgent: headers.get("user-agent"), ip: clientIp(headers), country: clientCountry(headers) });
+const cookieText = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+
+/** Public display name for a new account; never an insult from day one. */
+const displayName = (raw: string | null | undefined): string | null => {
+  const name = cleanText(raw ?? "").slice(0, 40);
+  return name && !isOffensive(name) ? name : null;
+};
 
 export function publicUser(u: User) {
   return {
@@ -65,416 +41,296 @@ export function publicUser(u: User) {
     balance: u.balance,
     referralCode: u.referralCode,
     emailVerified: !!u.emailVerified,
+    emailAlerts: u.emailAlerts,
+    hasPassword: !!u.passwordHash,
   };
 }
 
-function sessionCookieOpts(expiresAt: Date) {
-  return {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: "lax" as const,
-    path: "/",
-    expires: expiresAt,
-  };
-}
-
-// Resolve a ?ref code into attribution. An affiliate (scan/brand) vanity code
-// wins; otherwise it's treated as a user-to-user referral code.
-async function resolveRef(ref: string): Promise<{ referredById: string | null; affiliateId: string | null }> {
-  const raw = ref.trim();
-  if (!raw) return { referredById: null, affiliateId: null };
-  const aff = await db.affiliate.findUnique({ where: { code: raw.toLowerCase() } });
-  if (aff && aff.active) return { referredById: null, affiliateId: aff.id };
-  const referrer = await db.user.findUnique({ where: { referralCode: raw.toUpperCase() } });
-  return { referredById: referrer?.id ?? null, affiliateId: null };
-}
+const COOKIE = { httpOnly: true, secure: isProd, sameSite: "lax" as const, path: "/" };
 
 /**
- * Session plugin: resolves `user` (or null) from the session cookie and exposes
- * it globally. Named + deduped by Elysia, so `auth`, `me` and any other plugin
- * can `.use(withUser)` and share a single per-request resolution.
+ * Session plugin: resolves `user` (or null) from the session cookie. Named, so
+ * Elysia dedupes it: every route plugin can `.use(withUser)` and share one
+ * resolution per request.
  */
-export const withUser = new Elysia({ name: "with-user" }).derive(
-  { as: "global" },
-  async ({ cookie }) => {
-    const token = cookie[SESSION_COOKIE]?.value as string | undefined;
-    const user = await userFromToken(token);
-    return { user };
-  },
-);
+export const withUser = new Elysia({ name: "with-user" }).derive({ as: "global" }, async ({ cookie }) => {
+  const session = await sessionFromToken(cookie[SESSION_COOKIE]?.value);
+  return { user: session?.user ?? null, sessionId: session?.id ?? null };
+});
 
-/**
- * Auth plugin. Exposes `user` to any route via `withUser`, plus the auth
- * endpoints (register/login/logout/me/google).
- */
+async function openSession(cookie: any, user: User, meta: RequestMeta) {
+  const { token, expiresAt } = await createSession(user.id, meta);
+  cookie[SESSION_COOKIE].set({ value: token, ...COOKIE, expires: expiresAt });
+}
+
 export const auth = new Elysia({ name: "auth" })
   .use(withUser)
 
-  // --- Step 1: request a verification code (pre-registration, no account yet) ---
-  .post(
-    "/auth/request-code",
-    async ({ body, set }) => {
-      const email = body.email.trim().toLowerCase();
-      if (!isAllowedEmailDomain(email)) {
-        set.status = 422;
-        return { error: "email_domain_not_allowed" };
-      }
-      const existing = await db.user.findUnique({ where: { email } });
-      if (existing) {
-        set.status = 409;
-        return { error: "email_taken" };
-      }
-      // Cooldown: avoid spamming codes (30s between sends per email).
-      const prev = await db.emailVerification.findUnique({ where: { email } });
-      if (prev && Date.now() - prev.updatedAt.getTime() < 30_000) {
-        set.status = 429;
-        return { error: "too_soon" };
-      }
-      const code = String(Math.floor(100000 + Math.random() * 900000));
-      const codeHash = await codeHashFor(code, email);
-      const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-      await db.emailVerification.upsert({
-        where: { email },
-        update: { codeHash, expiresAt, attempts: 0 },
-        create: { email, codeHash, expiresAt },
-      });
-      const { subject, html } = verificationCodeEmail(code);
-      const sent = await sendEmail({ to: email, subject, html });
-      return { ok: true, sent };
-    },
-    { body: t.Object({ email: t.String({ format: "email" }) }) },
-  )
+  // --- Step 1: request a verification code (no account exists yet) ---
+  .post("/auth/request-code", async ({ body, set, request }) => {
+    const email = body.email.trim().toLowerCase();
+    if (!isAllowedEmailDomain(email)) { set.status = 422; return { error: "email_domain_not_allowed" }; }
+    if (limited(`code-ip:${clientIp(request.headers)}`, LIMITS.codePerIp)) { set.status = 429; return { error: "too_many_attempts" }; }
+    if (await db.user.findUnique({ where: { email }, select: { id: true } })) { set.status = 409; return { error: "email_taken" }; }
+    const prev = await db.emailVerification.findUnique({ where: { email } });
+    if (prev && Date.now() - prev.updatedAt.getTime() < 30_000) { set.status = 429; return { error: "too_soon" }; }
+    if (limited(`code:${email}`, LIMITS.codePerEmail)) { set.status = 429; return { error: "too_many_attempts" }; }
+    const code = randomDigits(6);
+    const data = { codeHash: await codeHashFor(code, email), expiresAt: new Date(Date.now() + 15 * 60 * 1000), attempts: 0 };
+    await db.emailVerification.upsert({ where: { email }, update: data, create: { email, ...data } });
+    const sent = await sendEmail({ to: email, ...verificationCodeEmail(code) });
+    if (!sent && isProd) { set.status = 502; return { error: "email_not_sent" }; }
+    return { ok: true, sent };
+  }, { body: t.Object({ email: t.String({ format: "email", maxLength: 200 }) }) })
 
-  // --- Step 2: register (requires a valid code → account is verified on creation) ---
-  .post(
-    "/auth/register",
-    async ({ body, cookie, set, request }) => {
-      const email = body.email.trim().toLowerCase();
-      if (!isAllowedEmailDomain(email)) {
-        set.status = 422;
-        return { error: "email_domain_not_allowed" };
-      }
-      const existing = await db.user.findUnique({ where: { email } });
-      if (existing) {
-        set.status = 409;
-        return { error: "email_taken" };
-      }
+  // --- Step 2: register with the emailed code (the account is born verified) ---
+  .post("/auth/register", async ({ body, cookie, set, request }) => {
+    const email = body.email.trim().toLowerCase();
+    const meta = metaOf(request.headers);
+    if (!isAllowedEmailDomain(email)) { set.status = 422; return { error: "email_domain_not_allowed" }; }
+    if (limited(`guess:${meta.ip}`, LIMITS.codeGuessPerIp)) { set.status = 429; return { error: "too_many_attempts" }; }
+    if (await db.user.findUnique({ where: { email }, select: { id: true } })) { set.status = 409; return { error: "email_taken" }; }
 
-      // Verify the emailed code (pre-registration gate).
-      const rec = await db.emailVerification.findUnique({ where: { email } });
-      if (!rec || rec.expiresAt < new Date()) {
-        set.status = 422;
-        return { error: "code_expired" };
-      }
-      if (rec.attempts >= 5) {
-        set.status = 429;
-        return { error: "too_many_attempts" };
-      }
-      const codeOk = (await codeHashFor(body.code, email)) === rec.codeHash;
-      if (!codeOk) {
-        await db.emailVerification.update({ where: { email }, data: { attempts: { increment: 1 } } });
-        set.status = 422;
-        return { error: "invalid_code" };
-      }
+    // Spend an attempt BEFORE comparing, so parallel guesses can't share one.
+    const spent = await db.emailVerification.updateMany({ where: { email, expiresAt: { gt: new Date() }, attempts: { lt: 5 } }, data: { attempts: { increment: 1 } } });
+    const rec = await db.emailVerification.findUnique({ where: { email } });
+    if (!rec || rec.expiresAt < new Date()) { set.status = 422; return { error: "code_expired" }; }
+    if (spent.count === 0) { set.status = 429; return { error: "too_many_attempts" }; }
+    if ((await codeHashFor(body.code, email)) !== rec.codeHash) { set.status = 422; return { error: "invalid_code" }; }
+    if (limited(`register:${meta.ip}`, LIMITS.registerPerIp)) { set.status = 429; return { error: "too_many_attempts" }; }
 
-      // Resolve an optional ?ref code: an affiliate (scan/brand) vanity code
-      // takes priority; otherwise fall back to a user-to-user referral code.
-      let referredById: string | null = null;
-      let affiliateId: string | null = null;
-      if (body.ref) {
-        ({ referredById, affiliateId } = await resolveRef(body.ref));
-      }
-
-      const user = await db.user.create({
-        data: {
-          email,
-          emailVerified: new Date(), // verified via the emailed code
-          passwordHash: await hashPassword(body.password),
-          name: body.name,
-          nickname: body.nickname ?? body.name ?? null,
-          country: body.country,
-          referralCode: await uniqueReferralCode(),
-          referredById,
-          affiliateId,
-          refCode: body.ref?.trim().toLowerCase() || null,
-        },
-      });
-      await db.emailVerification.delete({ where: { email } }).catch(() => {});
-
-      const { token, expiresAt } = await createSession(user.id, {
-        userAgent: request.headers.get("user-agent") ?? undefined,
-      });
-      cookie[SESSION_COOKIE].set({ value: token, ...sessionCookieOpts(expiresAt) });
-      return { user: publicUser(user) };
-    },
-    {
-      body: t.Object({
-        email: t.String({ format: "email" }),
-        code: t.String({ minLength: 6, maxLength: 6 }),
-        password: t.String({ minLength: 8, maxLength: 200 }),
-        name: t.Optional(t.String({ maxLength: 100 })),
-        nickname: t.Optional(t.String({ maxLength: 40 })),
-        country: t.Optional(t.String({ minLength: 2, maxLength: 2 })),
-        ref: t.Optional(t.String({ maxLength: 16 })),
-      }),
-    },
-  )
+    const refCode = cleanRef(body.ref) ?? cleanRef(cookieText(cookie["qori_ref"]?.value));
+    const user = await db.user.create({
+      data: {
+        email,
+        emailVerified: new Date(),
+        passwordHash: await hashPassword(body.password),
+        name: body.name ? cleanText(body.name) : null,
+        nickname: displayName(body.nickname ?? body.name),
+        country: body.country?.toUpperCase() ?? meta.country,
+        referralCode: await uniqueReferralCode(),
+        ...(await resolveRef(refCode)),
+        refCode,
+        signupIp: meta.ip,
+      },
+    });
+    await db.emailVerification.delete({ where: { email } }).catch(() => {});
+    await openSession(cookie, user, meta);
+    return { user: publicUser(user) };
+  }, {
+    body: t.Object({
+      email: t.String({ format: "email", maxLength: 200 }),
+      code: t.String({ pattern: "^[0-9]{6}$" }),
+      password: t.String({ minLength: 8, maxLength: 200 }),
+      name: t.Optional(t.String({ maxLength: 100 })),
+      nickname: t.Optional(t.String({ maxLength: 40 })),
+      country: t.Optional(t.String({ minLength: 2, maxLength: 2 })),
+      ref: t.Optional(t.String({ maxLength: 32 })),
+    }),
+  })
 
   // --- Verify email (link from the verification email) ---
   .get("/auth/verify-email", async ({ query, set }) => {
     const userId = query.token ? await verifyEmailToken(query.token) : null;
-    if (!userId) {
-      set.status = 302; set.headers.location = `${WEB_ORIGIN}/correo-verificado?ok=0`;
-      return;
-    }
-    await db.user.update({ where: { id: userId }, data: { emailVerified: new Date() } }).catch(() => {});
-    set.status = 302; set.headers.location = `${WEB_ORIGIN}/correo-verificado?ok=1`;
-  }, { query: t.Object({ token: t.Optional(t.String()) }) })
+    if (userId) await db.user.update({ where: { id: userId }, data: { emailVerified: new Date() } }).catch(() => {});
+    set.status = 302;
+    set.headers.location = `${WEB_ORIGIN}/correo-verificado?ok=${userId ? 1 : 0}`;
+  }, { query: t.Object({ token: t.Optional(t.String({ maxLength: 300 })) }) })
 
-  // --- Resend verification email ---
-  .post("/auth/resend-verification", async ({ user, set }: any) => {
+  .post("/auth/resend-verification", async ({ user, set }) => {
     if (!user) { set.status = 401; return { error: "unauthenticated" }; }
     if (user.emailVerified) return { ok: true, already: true };
-    await sendVerification(user).catch(() => {});
+    if (limited(`code:${user.email}`, LIMITS.codePerEmail)) { set.status = 429; return { error: "too_soon" }; }
+    const link = `${WEB_ORIGIN}/api/auth/verify-email?token=${encodeURIComponent(await makeEmailToken(user.id))}`;
+    await sendEmail({ to: user.email, ...verificationEmail(link) });
     return { ok: true };
   })
 
   // --- Login ---
-  .post(
-    "/auth/login",
-    async ({ body, cookie, set, request }) => {
-      const email = body.email.trim().toLowerCase();
-      if (loginBlocked(email)) {
-        set.status = 429;
-        return { error: "too_many_attempts" };
-      }
-      const user = await db.user.findUnique({ where: { email } });
-      if (!user || !user.passwordHash || !(await verifyPassword(body.password, user.passwordHash))) {
-        recordLoginFail(email);
-        set.status = 401;
-        return { error: "invalid_credentials" };
-      }
-      loginFails.delete(email);
-      const { token, expiresAt } = await createSession(user.id, {
-        userAgent: request.headers.get("user-agent") ?? undefined,
-      });
-      cookie[SESSION_COOKIE].set({ value: token, ...sessionCookieOpts(expiresAt) });
-      return { user: publicUser(user) };
-    },
-    {
-      body: t.Object({
-        email: t.String({ format: "email" }),
-        password: t.String(),
-      }),
-    },
-  )
+  .post("/auth/login", async ({ body, cookie, set, request }) => {
+    const email = body.email.trim().toLowerCase();
+    const meta = metaOf(request.headers);
+    // Three layers: this person on this account, this address on any account,
+    // and this account from anywhere (high, so nobody can lock a user out).
+    const pair = `login:${email}:${meta.ip}`, byIp = `login-ip:${meta.ip}`, byAccount = `login-acc:${email}`;
+    if (isLimited(pair, LIMITS.loginPerAccountIp) || isLimited(byIp, LIMITS.loginPerIp) || isLimited(byAccount, LIMITS.loginPerAccount)) {
+      set.status = 429;
+      return { error: "too_many_attempts" };
+    }
+    const user = await db.user.findUnique({ where: { email } });
+    if (!(await verifyPassword(body.password, user?.passwordHash)) || !user) {
+      limited(pair, LIMITS.loginPerAccountIp); limited(byIp, LIMITS.loginPerIp); limited(byAccount, LIMITS.loginPerAccount);
+      set.status = 401;
+      // Three out of four accounts were created with Google and have no
+      // password: tell them which door is theirs instead of "wrong password".
+      return { error: user && !user.passwordHash ? "use_google" : "invalid_credentials" };
+    }
+    resetLimit(pair);
+    if (!user.country && meta.country) await db.user.update({ where: { id: user.id }, data: { country: meta.country } }).catch(() => {});
+    await openSession(cookie, user, meta);
+    return { user: publicUser(user) };
+  }, { body: t.Object({ email: t.String({ format: "email", maxLength: 200 }), password: t.String({ maxLength: 200 }) }) })
 
-  // --- Forgot password: email a reset link ---
-  // Always responds ok (never reveals whether the email exists). 60s in-memory
-  // cooldown per email against abuse.
-  .post(
-    "/auth/forgot-password",
-    async ({ body, set }) => {
-      const email = body.email.trim().toLowerCase();
-      const now = Date.now();
-      const last = forgotCooldown.get(email) ?? 0;
-      if (now - last < 60_000) {
-        set.status = 429;
-        return { error: "too_soon" };
-      }
-      forgotCooldown.set(email, now);
-      if (forgotCooldown.size > 5000) {
-        for (const [k, v] of forgotCooldown) if (now - v > 10 * 60_000) forgotCooldown.delete(k);
-      }
-      const user = await db.user.findUnique({ where: { email } });
-      if (user) {
-        // Bound to the current password hash: once the password changes, every
-        // outstanding reset link for this account stops working (single-use).
-        const bind = await sha256Hex(user.passwordHash ?? "none");
-        const token = await makeScopedToken(user.id, "pwreset", 30 * 60 * 1000, bind);
-        const link = `${WEB_ORIGIN}/recuperar?token=${encodeURIComponent(token)}`;
-        const { subject, html } = passwordResetEmail(link);
-        void sendEmail({ to: user.email, subject, html }).catch(() => {});
-      }
-      return { ok: true };
-    },
-    { body: t.Object({ email: t.String({ format: "email" }) }) },
-  )
+  // --- Forgot password: email a reset link. Always answers ok. ---
+  .post("/auth/forgot-password", async ({ body, set, request }) => {
+    const email = body.email.trim().toLowerCase();
+    if (limited(`forgot:${email}`, { max: 1, windowMs: 60_000 })) { set.status = 429; return { error: "too_soon" }; }
+    if (limited(`forgot-ip:${clientIp(request.headers)}`, LIMITS.forgotPerIp)) { set.status = 429; return { error: "too_many_attempts" }; }
+    const user = await db.user.findUnique({ where: { email } });
+    if (user) {
+      // Bound to the current password hash: once it changes, every outstanding
+      // link for this account stops working (single use, nothing stored).
+      const token = await makeScopedToken(user.id, "pwreset", 30 * 60 * 1000, await sha256Hex(user.passwordHash ?? "none"));
+      void sendEmail({ to: user.email, ...passwordResetEmail(`${WEB_ORIGIN}/recuperar?token=${encodeURIComponent(token)}`) });
+    }
+    return { ok: true };
+  }, { body: t.Object({ email: t.String({ format: "email", maxLength: 200 }) }) })
 
-  // --- Reset password with an emailed token ---
-  // Sets the new password and revokes every existing session.
-  .post(
-    "/auth/reset-password",
-    async ({ body, set }) => {
-      const candidateId = peekTokenUserId(body.token);
-      const user = candidateId ? await db.user.findUnique({ where: { id: candidateId } }) : null;
-      if (!user) {
-        set.status = 422;
-        return { error: "invalid_token" };
-      }
-      // The signature is bound to the password hash at request time, so a link
-      // that was already used (password changed) no longer verifies.
-      const bind = await sha256Hex(user.passwordHash ?? "none");
-      const userId = await verifyScopedToken(body.token, "pwreset", bind);
-      if (!userId) {
-        set.status = 422;
-        return { error: "invalid_token" };
-      }
-      await db.user.update({
-        where: { id: userId },
-        data: { passwordHash: await hashPassword(body.password) },
-      });
-      await db.session.deleteMany({ where: { userId } }).catch(() => {});
-      return { ok: true };
-    },
-    {
-      body: t.Object({
-        token: t.String({ maxLength: 300 }),
-        password: t.String({ minLength: 8, maxLength: 200 }),
-      }),
-    },
-  )
+  // --- Reset password with an emailed token: revokes every session. ---
+  .post("/auth/reset-password", async ({ body, set, request }) => {
+    if (limited(`guess:${clientIp(request.headers)}`, LIMITS.codeGuessPerIp)) { set.status = 429; return { error: "too_many_attempts" }; }
+    const candidateId = peekTokenUserId(body.token);
+    const user = candidateId ? await db.user.findUnique({ where: { id: candidateId } }) : null;
+    const userId = user ? await verifyScopedToken(body.token, "pwreset", await sha256Hex(user.passwordHash ?? "none")) : null;
+    if (!user || !userId) { set.status = 422; return { error: "invalid_token" }; }
+    await db.user.update({
+      where: { id: userId },
+      // The link reached their inbox, which proves the address is theirs.
+      data: { passwordHash: await hashPassword(body.password), emailVerified: user.emailVerified ?? new Date() },
+    });
+    await db.session.deleteMany({ where: { userId } });
+    void sendEmail({ to: user.email, ...passwordChangedEmail() });
+    return { ok: true };
+  }, { body: t.Object({ token: t.String({ maxLength: 300 }), password: t.String({ minLength: 8, maxLength: 200 }) }) })
+
+  // --- Change (or set, for Google accounts) the password while signed in ---
+  .post("/auth/change-password", async ({ body, user, sessionId, set, request }) => {
+    if (!user) { set.status = 401; return { error: "unauthenticated" }; }
+    if (limited(`chpw:${user.id}`, { max: 8, windowMs: 15 * 60_000 }) || limited(`guess:${clientIp(request.headers)}`, LIMITS.codeGuessPerIp)) { set.status = 429; return { error: "too_many_attempts" }; }
+    if (user.passwordHash && !(await verifyPassword(body.current ?? "", user.passwordHash))) { set.status = 422; return { error: "wrong_password" }; }
+    await db.user.update({ where: { id: user.id }, data: { passwordHash: await hashPassword(body.password) } });
+    await db.session.deleteMany({ where: { userId: user.id, ...(sessionId ? { id: { not: sessionId } } : {}) } });
+    void sendEmail({ to: user.email, ...passwordChangedEmail() });
+    return { ok: true };
+  }, { body: t.Object({ current: t.Optional(t.String({ maxLength: 200 })), password: t.String({ minLength: 8, maxLength: 200 }) }) })
 
   // --- Logout ---
   .post("/auth/logout", async ({ cookie }) => {
-    await destroySession(cookie[SESSION_COOKIE]?.value as string | undefined);
+    await destroySession(cookie[SESSION_COOKIE]?.value);
     cookie[SESSION_COOKIE].remove();
     return { ok: true };
   })
+  .post("/auth/logout-others", async ({ user, sessionId, set }) => {
+    if (!user) { set.status = 401; return { error: "unauthenticated" }; }
+    const { count } = await db.session.deleteMany({ where: { userId: user.id, ...(sessionId ? { id: { not: sessionId } } : {}) } });
+    return { ok: true, closed: count };
+  })
 
-  // --- Current user --- (200 with user:null for anonymous, to avoid console noise)
-  .get("/auth/me", async ({ user }) => {
+  // --- Current user (200 with user:null when anonymous, to keep consoles clean) ---
+  .get("/auth/me", async ({ user, set }) => {
+    set.headers["cache-control"] = "no-store";
     if (!user) return { user: null };
-    const ticketCount = await db.ticket.count({ where: { ownerId: user.id } });
-    return { user: { ...publicUser(user), ticketCount } };
+    // "Tickets" everywhere means entries still in play or played: both kinds.
+    const [tickets, cards, wins, bingoWins] = await Promise.all([
+      db.ticket.count({ where: { ownerId: user.id } }),
+      db.bingoCard.count({ where: { ownerId: user.id } }),
+      db.winner.count({ where: { userId: user.id, prizeStatus: "PENDING", raffle: { legacy: false } } }),
+      db.bingoWin.count({ where: { userId: user.id, prizeStatus: "PENDING", raffle: { bingoGame: { endsAt: { lte: new Date() } } } } }),
+    ]);
+    return { user: { ...publicUser(user), ticketCount: tickets + cards, unclaimedPrizes: wins + bingoWins } };
   })
 
   // --- Google OAuth: start ---
   .get("/auth/google", ({ cookie, set, query }) => {
-    const clientId = process.env.GOOGLE_CLIENT_ID;
-    const redirectUri = process.env.GOOGLE_REDIRECT_URI;
-    if (!clientId || !redirectUri) {
-      // Not configured yet - bounce back to the login page with a friendly note
-      // instead of showing raw JSON.
-      set.status = 302; set.headers.location = `${WEB_ORIGIN}/entrar?oauth=unavailable`;
-      return;
-    }
-    // Carry the referral code (if the visitor arrived via ?ref=CODE) through the
-    // OAuth round-trip so Google sign-ups also credit the referrer.
-    const ref = (query.ref ?? "").trim().toUpperCase().slice(0, 32);
-    if (ref) cookie["qori_oauth_ref"].set({ value: ref, httpOnly: true, secure: isProd, sameSite: "lax", path: "/", maxAge: 600 });
-    else cookie["qori_oauth_ref"].remove();
+    const clientId = process.env.GOOGLE_CLIENT_ID, redirectUri = process.env.GOOGLE_REDIRECT_URI;
+    set.status = 302;
+    if (!clientId || !redirectUri) { set.headers.location = `${WEB_ORIGIN}/entrar?oauth=unavailable`; return; }
+    const short = { ...COOKIE, maxAge: 600 };
+    // Where to land afterwards, and who invited this person. The site also keeps
+    // the invite in a cookie, which is the fallback when the link lost it: most
+    // people sign up with Google, so this is where referrals are won or lost.
+    const next = safeNext(query.next), ref = cleanRef(query.ref) ?? cleanRef(cookieText(cookie["qori_ref"]?.value));
+    if (next) cookie["qori_oauth_next"].set({ value: next, ...short }); else cookie["qori_oauth_next"].remove();
+    if (ref) cookie["qori_oauth_ref"].set({ value: ref, ...short }); else cookie["qori_oauth_ref"].remove();
     const state = crypto.randomUUID();
-    cookie["qori_oauth_state"].set({
-      value: state,
-      httpOnly: true,
-      secure: isProd,
-      sameSite: "lax",
-      path: "/",
-      maxAge: 600,
-    });
+    cookie["qori_oauth_state"].set({ value: state, ...short });
     const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-    url.searchParams.set("client_id", clientId);
-    url.searchParams.set("redirect_uri", redirectUri);
-    url.searchParams.set("response_type", "code");
-    url.searchParams.set("scope", "openid email profile");
-    url.searchParams.set("state", state);
-    set.status = 302; set.headers.location = url.toString();
-  }, { query: t.Object({ ref: t.Optional(t.String()) }) })
+    url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, response_type: "code", scope: "openid email profile", state, prompt: "select_account" }).toString();
+    set.headers.location = url.toString();
+  }, { query: t.Object({ ref: t.Optional(t.String()), next: t.Optional(t.String()) }) })
 
   // --- Google OAuth: callback ---
-  .get(
-    "/auth/google/callback",
-    async ({ query, cookie, set, request }) => {
-      const clientId = process.env.GOOGLE_CLIENT_ID;
-      const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-      const redirectUri = process.env.GOOGLE_REDIRECT_URI;
-      if (!clientId || !clientSecret || !redirectUri) {
-        set.status = 501;
-        return { error: "google_oauth_not_configured" };
-      }
-      if (!query.code || !query.state || query.state !== cookie["qori_oauth_state"]?.value) {
-        set.status = 400;
-        return { error: "invalid_oauth_state" };
-      }
+  .get("/auth/google/callback", async ({ query, cookie, set, request }) => {
+    const back = (path: string) => { set.status = 302; set.headers.location = `${WEB_ORIGIN}${path}`; };
+    const clientId = process.env.GOOGLE_CLIENT_ID, clientSecret = process.env.GOOGLE_CLIENT_SECRET, redirectUri = process.env.GOOGLE_REDIRECT_URI;
+    if (!clientId || !clientSecret || !redirectUri) return back("/entrar?oauth=unavailable");
+    const next = safeNext(cookieText(cookie["qori_oauth_next"]?.value)) ?? "/";
+    const refCode = cleanRef(cookieText(cookie["qori_oauth_ref"]?.value));
+    const state = cookieText(cookie["qori_oauth_state"]?.value);
+    for (const c of ["qori_oauth_state", "qori_oauth_ref", "qori_oauth_next"]) cookie[c].remove();
+    // The buyer pressed "cancel", took too long, or the state doesn't match.
+    if (!query.code || !query.state || !state || query.state !== state) return back(`/entrar?oauth=${query.error === "access_denied" ? "cancelled" : "failed"}`);
 
-      // Exchange the code for tokens.
-      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+    let profile: { id: string; email: string; name?: string; picture?: string; verified_email?: boolean };
+    try {
+      const tokenRes = await fetchWithTimeout("https://oauth2.googleapis.com/token", {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          code: query.code,
-          client_id: clientId,
-          client_secret: clientSecret,
-          redirect_uri: redirectUri,
-          grant_type: "authorization_code",
-        }),
+        body: new URLSearchParams({ code: query.code, client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri, grant_type: "authorization_code" }),
       });
-      if (!tokenRes.ok) {
-        set.status = 502;
-        return { error: "google_token_exchange_failed" };
-      }
-      const tokens = (await tokenRes.json()) as { access_token: string };
+      if (!tokenRes.ok) throw new Error(`token ${tokenRes.status}`);
+      const { access_token } = (await tokenRes.json()) as { access_token: string };
+      const infoRes = await fetchWithTimeout("https://www.googleapis.com/oauth2/v2/userinfo", { headers: { authorization: `Bearer ${access_token}` } });
+      if (!infoRes.ok) throw new Error(`userinfo ${infoRes.status}`);
+      profile = await infoRes.json() as typeof profile;
+    } catch (e) {
+      console.error("google oauth", (e as Error).message);
+      return back("/entrar?oauth=failed");
+    }
+    // Accounts are linked by email, so an address Google hasn't verified must
+    // never open an existing account that uses it.
+    if (!profile.id || !profile.email || profile.verified_email !== true) return back("/entrar?oauth=unverified");
 
-      const infoRes = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
-        headers: { authorization: `Bearer ${tokens.access_token}` },
-      });
-      if (!infoRes.ok) {
-        set.status = 502;
-        return { error: "google_userinfo_failed" };
-      }
-      const profile = (await infoRes.json()) as {
-        id: string;
-        email: string;
-        name?: string;
-        picture?: string;
-        verified_email?: boolean;
-      };
+    const meta = metaOf(request.headers);
+    const { user, created } = await findOrCreateGoogleUser(profile, refCode, meta);
+    if (!user.country && meta.country) await db.user.update({ where: { id: user.id }, data: { country: meta.country } }).catch(() => {});
+    await openSession(cookie, user, meta);
+    return back(created && next === "/" ? "/sorteos?bienvenida=1" : next);
+  }, { query: t.Object({ code: t.Optional(t.String()), state: t.Optional(t.String()), error: t.Optional(t.String()) }, { additionalProperties: true }) });
 
-      // Link to an existing account (by oauth link or email) or create one.
-      const user = await db.$transaction(async (tx) => {
-        const existingLink = await tx.oAuthAccount.findUnique({
-          where: { provider_providerAccountId: { provider: "google", providerAccountId: profile.id } },
-          include: { user: true },
-        });
-        if (existingLink) return existingLink.user;
+async function findOrCreateGoogleUser(
+  profile: { id: string; email: string; name?: string; picture?: string }, refCode: string | null, meta: RequestMeta,
+): Promise<{ user: User; created: boolean }> {
+  const key = { provider_providerAccountId: { provider: "google", providerAccountId: profile.id } };
+  const linked = await db.oAuthAccount.findUnique({ where: key, include: { user: true } });
+  if (linked) return { user: linked.user, created: false };
 
-        const email = profile.email.trim().toLowerCase();
-        let u = await tx.user.findUnique({ where: { email } });
-        if (!u) {
-          // Apply ?ref attribution (affiliate vanity code or user referral).
-          const refCode = (cookie["qori_oauth_ref"]?.value ?? "").trim();
-          let referredById: string | null = null;
-          let affiliateId: string | null = null;
-          if (refCode) ({ referredById, affiliateId } = await resolveRef(refCode));
-          u = await tx.user.create({
-            data: {
-              email,
-              emailVerified: profile.verified_email ? new Date() : null,
-              name: profile.name,
-              nickname: profile.name,
-              avatarUrl: profile.picture,
-              referralCode: await uniqueReferralCode(),
-              referredById,
-              affiliateId,
-              refCode: refCode ? refCode.toLowerCase() : null,
-            },
-          });
-        }
-        await tx.oAuthAccount.create({
-          data: { provider: "google", providerAccountId: profile.id, userId: u.id },
-        });
-        return u;
-      });
-
-      const { token, expiresAt } = await createSession(user.id, {
-        userAgent: request.headers.get("user-agent") ?? undefined,
-      });
-      cookie[SESSION_COOKIE].set({ value: token, ...sessionCookieOpts(expiresAt) });
-      cookie["qori_oauth_state"].remove();
-      cookie["qori_oauth_ref"].remove();
-      // Back to the web app, now logged in.
-      set.status = 302; set.headers.location = WEB_ORIGIN;
-    },
-    { query: t.Object({ code: t.Optional(t.String()), state: t.Optional(t.String()) }) },
-  );
+  const email = profile.email.trim().toLowerCase();
+  const attribution = await resolveRef(refCode);
+  const referralCode = await uniqueReferralCode();
+  return db.$transaction(async (tx) => {
+    const existing = await tx.user.findUnique({ where: { email } });
+    const user = existing ?? await tx.user.create({
+      data: {
+        email,
+        emailVerified: new Date(),
+        name: profile.name ? cleanText(profile.name) : null,
+        nickname: displayName(profile.name),
+        avatarUrl: profile.picture,
+        country: meta.country,
+        referralCode,
+        ...attribution,
+        refCode,
+        signupIp: meta.ip,
+      },
+    });
+    if (existing && !existing.emailVerified) {
+      // Nobody proved they own this address until now. Drop whatever password
+      // and sessions it had, in case someone else set the account up as a trap.
+      await tx.user.update({ where: { id: existing.id }, data: { emailVerified: new Date(), passwordHash: null } });
+      await tx.session.deleteMany({ where: { userId: existing.id } });
+    }
+    await tx.oAuthAccount.create({ data: { provider: "google", providerAccountId: profile.id, userId: user.id } });
+    return { user, created: !existing };
+  });
+}

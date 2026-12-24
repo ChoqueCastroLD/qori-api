@@ -1,64 +1,115 @@
+// The draw engine. A raffle moves OPEN -> CLOSED -> DRAWING -> DRAWN:
+//
+//   OPEN     selling.
+//   CLOSED   the participant list is sealed: its root is published and the
+//            drand round that will decide the result is fixed. That round has
+//            NOT been emitted yet, so nobody (us included) can shape the list
+//            around a known result.
+//   DRAWING  this process is computing the result (seconds).
+//   DRAWN    result stored, seed revealed, the show/reveal is on its way.
+//
+// Every step is an atomic claim, so two schedulers or an admin click can race
+// without drawing twice, and any failure puts the raffle back where the next
+// tick can retry it. A raffle can never be left stuck.
+import type { Prisma, Raffle } from "@prisma/client";
 import { db } from "../db";
-import type { Raffle } from "@prisma/client";
 import { applyLedger } from "./wallet";
 import { hmacSha256Hex, sha256Hex } from "../fair";
-import { generateShow, generateShowV2, type GameType } from "../show";
+import { generateShowFor, type GameType } from "../show";
 import { publishDrawStart } from "./liveRaffles";
-import { newClaimCode, newBingoClaimCode } from "./claim";
+import { newClaimCode } from "./claim";
 import { ballOrder, findWinners, colsToCard, type BingoCols } from "./bingo";
+import { fetchRound, roundAfter, timeOfRound } from "./drand";
+import { LEAD_IN_MS, showDurationMs } from "./showTiming";
+import { bustRafflesCache } from "./rafflesCache";
 
-const DRAND_BASE = "https://api.drand.sh";
+type Tx = Prisma.TransactionClient;
 
-/** Fetch the latest drand round (fallback only). */
-export async function fetchDrandLatest(): Promise<{ round: number; randomness: string }> {
-  const res = await fetch(`${DRAND_BASE}/public/latest`);
-  if (!res.ok) throw new Error("drand_unreachable");
-  const j = (await res.json()) as { round: number; randomness: string };
-  return { round: j.round, randomness: j.randomness };
-}
+/** Money movements over many orders need more than Prisma's default 5 s. */
+const LONG_TX = { maxWait: 15_000, timeout: 120_000 };
 
-// drand chain params (genesis + period), cached. Used to map a time → round.
-let drandInfoCache: { genesis: number; period: number } | null = null;
-async function drandInfo(): Promise<{ genesis: number; period: number }> {
-  if (drandInfoCache) return drandInfoCache;
-  const res = await fetch(`${DRAND_BASE}/info`);
-  const j = (await res.json()) as { genesis_time: number; period: number };
-  drandInfoCache = { genesis: j.genesis_time, period: j.period };
-  return drandInfoCache;
-}
-function roundAt(timeSec: number, genesis: number, period: number): number {
-  if (timeSec <= genesis) return 1;
-  return Math.floor((timeSec - genesis) / period) + 1;
-}
-async function fetchDrandRound(round: number): Promise<{ round: number; randomness: string } | null> {
-  const res = await fetch(`${DRAND_BASE}/public/${round}`);
-  if (!res.ok) return null; // not published yet
-  const j = (await res.json()) as { round: number; randomness: string };
-  return { round: j.round, randomness: j.randomness };
-}
+export const FAIR_VERSION = 2;
 
 /**
- * The drand round fixed by the raffle's close time. The round number is fully
- * determined by `closesAt` (public), and its VALUE stays unpredictable until
- * that time - so neither the operator nor anyone else can grind or foresee it.
- * Returns null if that round hasn't been published yet (draw not ready).
+ * Lock a raffle row for the rest of the transaction and return its CURRENT
+ * state. Every writer (buy, edit card, freeze, refund) goes through this, so
+ * whoever comes second sees what the first one did.
  */
-export async function drandForCloseTime(closesAtMs: number): Promise<{ round: number; randomness: string } | null> {
-  const info = await drandInfo();
-  const round = roundAt(Math.floor(closesAtMs / 1000), info.genesis, info.period);
-  return fetchDrandRound(round);
+export async function lockRaffle(tx: Tx, where: { id: string } | { slug: string }): Promise<Raffle | null> {
+  const rows = "id" in where
+    ? await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Raffle" WHERE "id" = ${where.id} FOR UPDATE`
+    : await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Raffle" WHERE "slug" = ${where.slug} FOR UPDATE`;
+  return rows[0] ? tx.raffle.findUnique({ where: { id: rows[0].id } }) : null;
 }
 
-/** Deterministic root binding the exact participant set into the entropy. */
-export async function computeTicketsRoot(raffleId: string): Promise<string> {
-  const tickets = await db.ticket.findMany({
-    where: { raffleId },
-    orderBy: { number: "asc" },
-    select: { number: true, ownerId: true },
-  });
-  const canonical = tickets.map((t) => `${t.number}:${t.ownerId ?? ""}`).join("|");
-  return sha256Hex(canonical);
+// ---------------------------------------------------------------- roots
+
+/** Root of a ticket list: sha256("number:ownerId|number:ownerId|..."). */
+export function ticketsRoot(tickets: { number: number; ownerId: string | null }[]): Promise<string> {
+  return sha256Hex(tickets.map((t) => `${t.number}:${t.ownerId ?? ""}`).join("|"));
 }
+
+/** Root of a bingo card set: sha256("seq:key:ownerId|..."). */
+export function cardsRoot(cards: { seq: number; key: string; ownerId: string }[]): Promise<string> {
+  return sha256Hex(cards.map((c) => `${c.seq}:${c.key}:${c.ownerId}`).join("|"));
+}
+
+async function computeRoot(tx: Tx, raffle: Pick<Raffle, "id" | "kind">): Promise<{ root: string; count: number }> {
+  if (raffle.kind === "BINGO") {
+    const cards = await tx.bingoCard.findMany({ where: { raffleId: raffle.id }, orderBy: { seq: "asc" }, select: { seq: true, key: true, ownerId: true } });
+    return { root: await cardsRoot(cards), count: cards.length };
+  }
+  const tickets = await tx.ticket.findMany({ where: { raffleId: raffle.id }, orderBy: { number: "asc" }, select: { number: true, ownerId: true } });
+  return { root: await ticketsRoot(tickets), count: tickets.length };
+}
+
+/** Entries sold so far (tickets or bingo cards). */
+export function soldCount(client: Tx | typeof db, raffle: Pick<Raffle, "id" | "kind">): Promise<number> {
+  return raffle.kind === "BINGO"
+    ? client.bingoCard.count({ where: { raffleId: raffle.id } })
+    : client.ticket.count({ where: { raffleId: raffle.id } });
+}
+
+// ---------------------------------------------------------------- 1. freeze
+
+export type FreezeResult =
+  | { ok: true; round: number; drawsAt: Date; count: number }
+  | { ok: false; reason: "not_open" | "below_minimum" | "blocked"; count: number; minTickets: number };
+
+/**
+ * Seal the participant list and commit to the drand round that will decide it:
+ * the first one emitted after this instant.
+ */
+export async function freezeRaffle(raffleId: string, opts: { manual?: boolean } = {}): Promise<FreezeResult> {
+  const res = await db.$transaction(async (tx): Promise<FreezeResult> => {
+    const raffle = await lockRaffle(tx, { id: raffleId });
+    if (!raffle || raffle.status !== "OPEN") return { ok: false, reason: "not_open", count: 0, minTickets: raffle?.minTickets ?? 0 };
+    if (raffle.blocked) return { ok: false, reason: "blocked", count: 0, minTickets: raffle.minTickets };
+    const { root, count } = await computeRoot(tx, raffle);
+    // An empty raffle can't have a winner even when its minimum is 0.
+    if (count < Math.max(1, raffle.minTickets)) return { ok: false, reason: "below_minimum", count, minTickets: raffle.minTickets };
+
+    const frozenAt = new Date();
+    const round = roundAfter(frozenAt.getTime());
+    await tx.raffle.update({
+      where: { id: raffleId },
+      data: {
+        status: "CLOSED",
+        ticketsRoot: root,
+        drandRound: BigInt(round),
+        fairVersion: FAIR_VERSION,
+        frozenAt,
+        // A manual early draw closes the sale now; keep the public clock honest.
+        ...(opts.manual && (!raffle.closesAt || raffle.closesAt > frozenAt) ? { closesAt: frozenAt } : {}),
+      },
+    });
+    return { ok: true, round, drawsAt: new Date(timeOfRound(round)), count };
+  }, LONG_TX);
+  if (res.ok) bustRafflesCache();
+  return res;
+}
+
+// ---------------------------------------------------------------- 2. draw
 
 export interface DrawResult {
   winners: { position: number; number: number }[];
@@ -68,217 +119,151 @@ export interface DrawResult {
 }
 
 /**
- * Execute the draw: fetch drand, compute the show, persist winners + reveal the
- * seed. Atomically claims the raffle (OPEN/CLOSED → DRAWN) so it can't run twice
- * even if the admin and the scheduler race. Returns null if already claimed.
+ * Draw a sealed raffle. Returns null when it isn't this call's turn: the drand
+ * round hasn't been emitted yet, or someone else already claimed it.
  */
 export async function executeDraw(raffleId: string): Promise<DrawResult | null> {
-  // Claim: only proceed if still open/closed.
-  const claim = await db.raffle.updateMany({
-    where: { id: raffleId, status: { in: ["OPEN", "CLOSED"] } },
-    data: { status: "DRAWING" },
-  });
+  const sealed = await db.raffle.findUnique({ where: { id: raffleId } });
+  if (!sealed || sealed.status !== "CLOSED" || sealed.drandRound == null || !sealed.ticketsRoot || !sealed.serverSeed) return null;
+  const drand = await fetchRound(Number(sealed.drandRound));
+  if (!drand) return null; // not emitted yet (or relays unreachable): retry next tick
+
+  const claim = await db.raffle.updateMany({ where: { id: raffleId, status: "CLOSED" }, data: { status: "DRAWING" } });
   if (claim.count === 0) return null;
+  try {
+    const raffle = await db.raffle.findUniqueOrThrow({ where: { id: raffleId } });
+    // The list was sealed; prove it hasn't moved before deciding anything.
+    const { root } = await computeRoot(db, raffle);
+    if (root !== raffle.ticketsRoot) throw new Error("participant list changed after it was sealed");
 
-  const raffle = await db.raffle.findUnique({ where: { id: raffleId } });
-  if (!raffle) {
-    await db.raffle.update({ where: { id: raffleId }, data: { status: "OPEN" } }).catch(() => {});
-    return null;
+    const publicEntropy = `${drand.round}:${drand.randomness}:${raffle.ticketsRoot}`;
+    const digest = await hmacSha256Hex(raffle.serverSeed!, publicEntropy);
+    const settle = { drandValue: drand.randomness, drawDigest: digest };
+    const winners = raffle.kind === "BINGO" ? await settleBingo(raffle, digest, settle) : await settleShow(raffle, digest, settle);
+    bustRafflesCache();
+    publishDrawStart(raffle.slug);
+    return { winners, publicEntropy, digest, drandRound: drand.round };
+  } catch (e) {
+    // Put it back so the next tick retries; nothing was committed.
+    await db.raffle.updateMany({ where: { id: raffleId, status: "DRAWING" }, data: { status: "CLOSED" } }).catch(() => {});
+    throw e;
   }
+}
 
-  // Bingo raffles use their own card-based draw (ball order + full-card winners).
-  if (raffle.kind === "BINGO") return executeBingoDraw(raffle);
+type Settle = { drandValue: string; drawDigest: string };
 
-  const tickets = await db.ticket.findMany({ where: { raffleId }, orderBy: { number: "asc" } });
-  if (tickets.length === 0) {
-    await db.raffle.update({ where: { id: raffleId }, data: { status: "OPEN" } });
-    return null;
-  }
+async function claimCodes(n: number): Promise<string[]> {
+  const codes = new Set<string>();
+  while (codes.size < n) codes.add(await newClaimCode());
+  return [...codes];
+}
 
-  // Use the drand round fixed by the close time (no operator grinding). If that
-  // round isn't published yet, put the raffle back to OPEN and retry next tick.
-  const drand = raffle.closesAt
-    ? await drandForCloseTime(raffle.closesAt.getTime())
-    : await fetchDrandLatest();
-  if (!drand) {
-    await db.raffle.update({ where: { id: raffleId }, data: { status: "OPEN" } });
-    return null;
-  }
-  const ticketsRoot = await computeTicketsRoot(raffleId);
-  const publicEntropy = `${drand.round}:${drand.randomness}:${ticketsRoot}`;
-  const digest = await hmacSha256Hex(raffle.serverSeed!, publicEntropy);
-
-  const showOpts = {
+async function settleShow(raffle: Raffle, digest: string, settle: Settle) {
+  const tickets = await db.ticket.findMany({ where: { raffleId: raffle.id }, orderBy: { number: "asc" }, select: { id: true, number: true, ownerId: true } });
+  const show = generateShowFor(raffle.showVersion, {
     digest,
     ticketCount: tickets.length,
     winnersCount: raffle.winnersCount,
-    games: (raffle.games as GameType[]) ?? ["ELIMINATION"],
+    games: (raffle.games as GameType[]) ?? [],
     finale: (raffle.finale as GameType) ?? null,
-  };
-  // Version 2 = per-game deterministic sims (winners = survivors); legacy = v1.
-  const useV2 = raffle.showVersion === 2;
-  const show = useV2 ? generateShowV2(showOpts) : generateShow(showOpts);
-  const winnerTickets = show.winners.map((idx) => tickets[idx]);
-  // A unique prize-claim code per winner, generated up front.
-  const claimCodes: string[] = [];
-  for (let i = 0; i < winnerTickets.length; i++) claimCodes.push(await newClaimCode());
+  });
+  const winners = show.winners.map((idx) => tickets[idx]);
+  const codes = await claimCodes(winners.length);
+  // A short head start, so everybody sees the show from its first frame.
+  const startsAt = new Date(Date.now() + LEAD_IN_MS);
+  const endsAt = new Date(startsAt.getTime() + showDurationMs(show));
 
   await db.$transaction(async (tx) => {
-    await tx.raffle.update({
-      where: { id: raffleId },
-      data: {
-        status: "DRAWN",
-        drandRound: BigInt(drand.round),
-        drandValue: drand.randomness,
-        ticketsRoot,
-        drawDigest: digest,
-        drawnAt: new Date(),
-      },
+    await tx.raffle.update({ where: { id: raffle.id }, data: { status: "DRAWN", drawnAt: new Date(), ...settle } });
+    await tx.winner.createMany({
+      data: winners.map((w, i) => ({ raffleId: raffle.id, ticketId: w.id, userId: w.ownerId, position: i + 1, claimCode: codes[i] })),
     });
-    for (let i = 0; i < winnerTickets.length; i++) {
-      await tx.winner.create({
-        data: { raffleId, ticketId: winnerTickets[i].id, userId: winnerTickets[i].ownerId, position: i + 1, claimCode: claimCodes[i] },
-      });
-    }
-    // startsAt = now → the live synchronized show begins immediately.
+    const show_ = show as unknown as Prisma.InputJsonValue;
     await tx.drawShow.upsert({
-      where: { raffleId },
-      update: { stages: show as any, startsAt: new Date() },
-      create: { raffleId, stages: show as any, startsAt: new Date(), endsAt: null },
+      where: { raffleId: raffle.id },
+      update: { stages: show_, startsAt, endsAt },
+      create: { raffleId: raffle.id, stages: show_, startsAt, endsAt },
     });
-  });
-
-  // Push everyone watching into the live show the instant it's ready.
-  publishDrawStart(raffle.slug);
-
-  // No email at draw time: it lands ~2 min late (useless). Participants are
-  // warned ~5 min before by the scheduler (startingSoonEmail); results emails
-  // go out when the show ends (sendResults).
-
-  return {
-    winners: winnerTickets.map((wt, i) => ({ position: i + 1, number: wt.number })),
-    publicEntropy,
-    digest,
-    drandRound: drand.round,
-  };
+  }, LONG_TX);
+  return winners.map((w, i) => ({ position: i + 1, number: w.number }));
 }
 
-/** Deterministic root binding the exact card set into the entropy (bingo). */
-async function computeCardsRoot(raffleId: string): Promise<string> {
-  const cards = await db.bingoCard.findMany({
-    where: { raffleId },
-    orderBy: { seq: "asc" },
-    select: { seq: true, key: true, ownerId: true },
-  });
-  const canonical = cards.map((c) => `${c.seq}:${c.key}:${c.ownerId}`).join("|");
-  return sha256Hex(canonical);
+/** Seconds between balls, clamped so a game can't be instant or endless. */
+export const bingoInterval = (sec: number | null | undefined) => Math.min(60, Math.max(6, sec ?? 18));
+
+/** Split a prize in cents; the odd cents go to the first winners so it adds up. */
+export function splitPrize(cents: number, n: number): number[] {
+  const base = Math.floor(cents / n);
+  const rest = cents - base * n;
+  return Array.from({ length: n }, (_, i) => base + (i < rest ? 1 : 0));
 }
 
-/**
- * Bingo draw: derive the 75-ball order from the provably-fair digest, find the
- * card(s) that complete first (full card), split the prize's USD value on a
- * same-ball tie, and lay down the synchronized ball timeline. `raffle` is
- * already claimed to DRAWING by executeDraw. Reverts to OPEN if not ready.
- */
-async function executeBingoDraw(raffle: Raffle): Promise<DrawResult | null> {
-  const raffleId = raffle.id;
-  const cards = await db.bingoCard.findMany({ where: { raffleId }, orderBy: { seq: "asc" } });
-  if (cards.length === 0) {
-    await db.raffle.update({ where: { id: raffleId }, data: { status: "OPEN" } });
-    return null;
-  }
-
-  const drand = raffle.closesAt
-    ? await drandForCloseTime(raffle.closesAt.getTime())
-    : await fetchDrandLatest();
-  if (!drand) {
-    await db.raffle.update({ where: { id: raffleId }, data: { status: "OPEN" } });
-    return null;
-  }
-
-  const cardsRoot = await computeCardsRoot(raffleId);
-  const publicEntropy = `${drand.round}:${drand.randomness}:${cardsRoot}`;
-  const digest = await hmacSha256Hex(raffle.serverSeed!, publicEntropy);
+async function settleBingo(raffle: Raffle, digest: string, settle: Settle) {
+  const cards = await db.bingoCard.findMany({ where: { raffleId: raffle.id }, orderBy: { seq: "asc" }, select: { id: true, seq: true, ownerId: true, cols: true } });
   const order = ballOrder(digest);
+  const { winners, winningBallIndex } = findWinners(cards.map((c) => ({ ...c, card: colsToCard(c.cols as unknown as BingoCols) })), order);
+  const shares = splitPrize(raffle.prizeValue, winners.length);
+  const codes = await claimCodes(winners.length);
 
-  const { winners, winningBallIndex } = findWinners(
-    cards.map((c) => ({ card: colsToCard(c.cols as unknown as BingoCols), id: c.id, ownerId: c.ownerId, seq: c.seq })),
-    order,
-  );
-
-  // Split the prize's USD value equally on a tie; the odd cents go to the first
-  // winners so the shares always sum to exactly prizeValue.
-  const n = winners.length;
-  const base = Math.floor(raffle.prizeValue / n);
-  const remainder = raffle.prizeValue - base * n;
-  const shares = winners.map((_, i) => base + (i < remainder ? 1 : 0));
-
-  const claimCodes: string[] = [];
-  for (let i = 0; i < n; i++) claimCodes.push(await newBingoClaimCode());
-
-  // Seconds between balls, configurable per raffle (default 18). Clamped to a
-  // sane range so a game can't be instant or absurdly long.
-  const intervalSec = Math.min(60, Math.max(6, raffle.bingoIntervalSec ?? 18));
-
+  const intervalSec = bingoInterval(raffle.bingoIntervalSec);
   const startsAt = new Date();
-  // The reveal runs until the winning ball is called.
   const endsAt = new Date(startsAt.getTime() + (winningBallIndex + 1) * intervalSec * 1000);
 
   await db.$transaction(async (tx) => {
-    await tx.raffle.update({
-      where: { id: raffleId },
-      data: {
-        status: "DRAWN",
-        drandRound: BigInt(drand.round),
-        drandValue: drand.randomness,
-        ticketsRoot: cardsRoot,
-        drawDigest: digest,
-        drawnAt: new Date(),
-      },
+    await tx.raffle.update({ where: { id: raffle.id }, data: { status: "DRAWN", drawnAt: new Date(), ...settle } });
+    await tx.bingoWin.createMany({
+      data: winners.map((w, i) => ({ raffleId: raffle.id, cardId: w.id, userId: w.ownerId, position: i + 1, shareUsd: shares[i], claimCode: codes[i] })),
     });
-    for (let i = 0; i < n; i++) {
-      await tx.bingoWin.create({
-        data: {
-          raffleId,
-          cardId: winners[i].id,
-          userId: winners[i].ownerId,
-          position: i + 1,
-          shareUsd: shares[i],
-          claimCode: claimCodes[i],
-        },
-      });
-    }
     await tx.bingoGame.upsert({
-      where: { raffleId },
+      where: { raffleId: raffle.id },
       update: { ballOrder: order, intervalSec, startsAt, endsAt },
-      create: { raffleId, ballOrder: order, intervalSec, startsAt, endsAt },
+      create: { raffleId: raffle.id, ballOrder: order, intervalSec, startsAt, endsAt },
     });
-  });
-
-  publishDrawStart(raffle.slug);
-
-  return {
-    winners: winners.map((w, i) => ({ position: i + 1, number: w.seq })),
-    publicEntropy,
-    digest,
-    drandRound: drand.round,
-  };
+  }, LONG_TX);
+  return winners.map((w, i) => ({ position: i + 1, number: w.seq }));
 }
 
-/** Cancel a raffle and refund all spent lingotes. */
-export async function refundRaffle(raffleId: string): Promise<number> {
-  const raffle = await db.raffle.findUnique({ where: { id: raffleId } });
-  if (!raffle) return 0;
-  const orders = await db.order.findMany({ where: { raffleId, status: "CONFIRMED" } });
-  await db.$transaction(async (tx) => {
-    for (const o of orders) {
-      await applyLedger(tx, {
-        userId: o.userId, amount: o.costLingotes, type: "REFUND",
-        refType: "order", refId: o.id, memo: `Reembolso: ${raffle.title} cancelado`,
-      });
-      await tx.order.update({ where: { id: o.id }, data: { status: "REFUNDED" } });
-    }
-    await tx.raffle.update({ where: { id: raffleId }, data: { status: "CANCELLED" } });
+// ---------------------------------------------------------------- recovery
+
+/**
+ * Put back raffles whose draw died half-way (a crash or a deploy at the worst
+ * moment). Drawing takes seconds, so anything older than a minute is orphaned.
+ */
+export async function recoverStuckDraws(olderThanMs = 60_000): Promise<number> {
+  const { count } = await db.raffle.updateMany({
+    where: { status: "DRAWING", drawnAt: null, updatedAt: { lt: new Date(Date.now() - olderThanMs) } },
+    data: { status: "CLOSED" },
   });
-  return orders.length;
+  return count;
+}
+
+// ---------------------------------------------------------------- refund
+
+/**
+ * Cancel a raffle and give every spent lingote back. The status change is the
+ * claim: a second call (another tick, an impatient admin) finds it already
+ * CANCELLED and does nothing. Returns null when there was nothing to cancel.
+ */
+export async function refundRaffle(raffleId: string): Promise<{ orders: number; lingotes: number } | null> {
+  const res = await db.$transaction(async (tx) => {
+    const raffle = await lockRaffle(tx, { id: raffleId });
+    if (!raffle || raffle.status === "CANCELLED" || raffle.status === "DRAWN" || raffle.status === "DRAWING") return null;
+    await tx.raffle.update({ where: { id: raffleId }, data: { status: "CANCELLED" } });
+    const orders = await tx.order.findMany({ where: { raffleId, status: "CONFIRMED" }, orderBy: { createdAt: "asc" } });
+    let lingotes = 0;
+    for (const o of orders) {
+      // Free entries have nothing to give back: no zero-lingote noise in the wallet.
+      if (o.costLingotes > 0) {
+        await applyLedger(tx, {
+          userId: o.userId, amount: o.costLingotes, type: "REFUND",
+          refType: "order", refId: o.id, memo: `Reembolso: ${raffle.title} cancelado`,
+        });
+        lingotes += o.costLingotes;
+      }
+    }
+    await tx.order.updateMany({ where: { raffleId, status: "CONFIRMED" }, data: { status: "REFUNDED" } });
+    return { orders: orders.length, lingotes };
+  }, LONG_TX);
+  if (res) bustRafflesCache();
+  return res;
 }

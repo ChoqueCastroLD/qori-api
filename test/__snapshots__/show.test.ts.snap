@@ -1,0 +1,7 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`show v3 past draws are untouched: v2 still yields its original result 1`] = `
+[
+  36,
+]
+`;

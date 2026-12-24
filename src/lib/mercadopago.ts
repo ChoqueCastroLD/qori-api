@@ -1,6 +1,8 @@
 // MercadoPago Checkout Pro integration. Charges in the account's local currency
 // (PEN for a Peru account); our topups are in USD, so we convert.
 import { getRates } from "./fx";
+import { fetchWithTimeout } from "./net";
+import type { FeeBreakdown } from "./topups";
 
 const MP_TOKEN = process.env.MP_ACCESS_TOKEN ?? "";
 const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "https://qori.cc";
@@ -29,7 +31,7 @@ export async function createPreference(t: {
 }): Promise<{ id: string; url: string }> {
   const rate = await usdRate();
   const unitPrice = Math.round((t.amountUsd / 100) * rate * 100) / 100;
-  const res = await fetch("https://api.mercadopago.com/checkout/preferences", {
+  const res = await fetchWithTimeout("https://api.mercadopago.com/checkout/preferences", {
     method: "POST",
     headers: { authorization: `Bearer ${MP_TOKEN}`, "content-type": "application/json" },
     body: JSON.stringify({
@@ -58,20 +60,13 @@ export async function createPreference(t: {
   return { id: d.id, url: d.init_point };
 }
 
-export interface FeeBreakdown {
-  chargeCurrency: string; // ISO code actually charged
-  grossAmount: number; // minor units (cents)
-  feeAmount: number;
-  netAmount: number;
-}
-
 /** Fetch a payment to confirm its real status (never trust the webhook blindly). */
 export async function getPayment(id: string): Promise<{
   status: string;
   external_reference?: string;
   breakdown?: FeeBreakdown;
 } | null> {
-  const res = await fetch(`https://api.mercadopago.com/v1/payments/${id}`, {
+  const res = await fetchWithTimeout(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(id)}`, {
     headers: { authorization: `Bearer ${MP_TOKEN}` },
   });
   if (!res.ok) return null;
@@ -89,7 +84,7 @@ export async function getPayment(id: string): Promise<{
 
 /** Find an approved payment by our external_reference (for reconciliation). */
 export async function searchApprovedPayment(externalRef: string): Promise<{ id: string } | null> {
-  const res = await fetch(
+  const res = await fetchWithTimeout(
     `https://api.mercadopago.com/v1/payments/search?external_reference=${encodeURIComponent(externalRef)}&status=approved`,
     { headers: { authorization: `Bearer ${MP_TOKEN}` } },
   );

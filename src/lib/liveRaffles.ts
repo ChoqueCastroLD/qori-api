@@ -1,27 +1,100 @@
-// In-process registry of open WebSocket clients for live ticket counts.
-// Single backend instance, so a Set is enough. (SSE was buffered by the proxy
-// chain, so we push over WebSocket instead.)
-const sockets = new Set<{ send: (data: string) => void }>();
+// The realtime hub: every open tab holds one WebSocket. Site-wide events (a
+// ticket sold, a draw starting) go to everyone; chat, reactions and the viewer
+// count go only to the room of the raffle being watched.
+//
+// Single backend instance, so in-process state is enough. (SSE was buffered by
+// the proxy chain, hence WebSocket.)
 
-export function addSocket(ws: { send: (data: string) => void }): void {
-  sockets.add(ws);
-}
-export function removeSocket(ws: { send: (data: string) => void }): void {
-  sockets.delete(ws);
+/** The underlying socket. Elysia wraps it in a NEW object for every event, so
+ * the raw one is the only stable identity to key by. */
+export interface RawSocket { send(data: string): unknown; close(code?: number, reason?: string): void; }
+
+interface Client { userId: string | null; room: string | null; }
+
+const clients = new Map<RawSocket, Client>();
+const rooms = new Map<string, Set<RawSocket>>();
+const MAX_CLIENTS = 20_000;
+
+export function addClient(raw: RawSocket, userId: string | null): boolean {
+  if (clients.size >= MAX_CLIENTS) return false;
+  clients.set(raw, { userId, room: null });
+  return true;
 }
 
-/** Broadcast a raffle's new sold count to every connected client. */
+function leaveRoom(raw: RawSocket): void {
+  const c = clients.get(raw);
+  if (!c?.room) return;
+  const members = rooms.get(c.room);
+  members?.delete(raw);
+  if (members && members.size === 0) rooms.delete(c.room);
+  else scheduleViewers(c.room);
+  c.room = null;
+}
+
+export function removeClient(raw: RawSocket): void {
+  leaveRoom(raw);
+  clients.delete(raw);
+}
+
+export function joinRoom(raw: RawSocket, slug: string): void {
+  const c = clients.get(raw);
+  if (!c || c.room === slug) return;
+  leaveRoom(raw);
+  let members = rooms.get(slug);
+  if (!members) rooms.set(slug, (members = new Set()));
+  members.add(raw);
+  c.room = slug;
+  scheduleViewers(slug);
+}
+
+export const clientOf = (raw: RawSocket): Client | undefined => clients.get(raw);
+export const roomSize = (slug: string): number => rooms.get(slug)?.size ?? 0;
+export const connectionCount = (): number => clients.size;
+
+function sendTo(targets: Iterable<RawSocket>, payload: unknown): void {
+  const data = JSON.stringify(payload);
+  for (const raw of targets) {
+    try { raw.send(data); } catch { /* closing; close() will clean it up */ }
+  }
+}
+
+const everyone = (payload: unknown) => sendTo(clients.keys(), payload);
+const room = (slug: string, payload: unknown) => { const m = rooms.get(slug); if (m) sendTo(m, payload); };
+
+// ------------------------------------------------------------- site-wide
+
+/** A raffle's new sold count. */
 export function publishSold(slug: string, sold: number, total: number): void {
-  const payload = JSON.stringify({ slug, sold, total });
-  for (const ws of sockets) {
-    try { ws.send(payload); } catch {}
-  }
+  everyone({ slug, sold, total });
+}
+/** A raffle just started drawing: clients enter the live show. */
+export function publishDrawStart(slug: string): void {
+  everyone({ slug, draw: true });
+}
+/** Something about the raffle list changed (published, edited, cancelled). */
+export function publishRafflesChanged(): void {
+  everyone({ t: "raffles" });
 }
 
-/** Broadcast that a raffle just started drawing → clients enter the live show. */
-export function publishDrawStart(slug: string): void {
-  const payload = JSON.stringify({ slug, draw: true });
-  for (const ws of sockets) {
-    try { ws.send(payload); } catch {}
-  }
+// ------------------------------------------------------------- per room
+
+export function publishChat(slug: string, message: unknown): void {
+  room(slug, { t: "chat", slug, message });
+}
+export function publishChatDelete(slug: string, id: string): void {
+  room(slug, { t: "chat-del", slug, id });
+}
+export function publishReaction(slug: string, emoji: string, userId: string | null): void {
+  room(slug, { t: "react", slug, emoji, userId });
+}
+
+// Viewer counts change on every join/leave: coalesce to one message per second.
+const pendingViewers = new Set<string>();
+function scheduleViewers(slug: string): void {
+  if (pendingViewers.has(slug)) return;
+  pendingViewers.add(slug);
+  setTimeout(() => {
+    pendingViewers.delete(slug);
+    room(slug, { t: "viewers", slug, count: roomSize(slug) });
+  }, 1000);
 }

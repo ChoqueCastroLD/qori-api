@@ -1,11 +1,9 @@
+import type { TopUp } from "@prisma/client";
 import { db } from "../db";
 import { applyLedger } from "./wallet";
 import { sendEmail, topupApprovedEmail } from "./email";
 
-/**
- * Credit a topup's lingotes exactly once (idempotent). Returns true if it
- * credited now. Used by the MP webhook, the PayPal return, and reconciliation.
- */
+/** Settlement figures from the processor, in the charge currency's minor units. */
 export interface FeeBreakdown {
   chargeCurrency: string;
   grossAmount: number;
@@ -13,39 +11,47 @@ export interface FeeBreakdown {
   netAmount: number;
 }
 
+/**
+ * Credit a top-up's lingotes exactly once. Returns true if THIS call credited.
+ *
+ * Webhook, browser return and reconciliation can all report the same payment at
+ * the same instant. The status flip is the claim: only the call that moves the
+ * row to PAID goes on to touch the balance. A partial unique index on the
+ * ledger backs this up at the database level.
+ *
+ * A payment that lands late on a top-up we had given up on (FAILED) is still
+ * real money, so it is credited too. REFUNDED ones never are.
+ */
 export async function creditTopupIfPending(
   topupId: string,
-  opts: { providerRef?: string; memoLabel: string; breakdown?: FeeBreakdown },
+  opts: { providerRef?: string; memoLabel: string; breakdown?: FeeBreakdown; confirmedById?: string },
 ): Promise<boolean> {
-  let credited = false;
-  await db.$transaction(async (tx) => {
-    const topup = await tx.topUp.findUnique({ where: { id: topupId } });
-    if (!topup || topup.status === "PAID") return;
-    await applyLedger(tx, {
-      userId: topup.userId,
-      amount: topup.lingotes,
-      type: "TOPUP",
-      refType: "topup",
-      refId: topup.id,
-      memo: `${opts.memoLabel} $${(topup.amountUsd / 100).toFixed(2)}`,
-    });
-    await tx.topUp.update({
-      where: { id: topup.id },
+  const topup = await db.$transaction(async (tx): Promise<TopUp | null> => {
+    const claim = await tx.topUp.updateMany({
+      where: { id: topupId, status: { in: ["PENDING", "FAILED"] } },
       data: {
         status: "PAID",
         confirmedAt: new Date(),
-        providerRef: opts.providerRef ?? topup.providerRef,
+        ...(opts.providerRef ? { providerRef: opts.providerRef } : {}),
+        ...(opts.confirmedById ? { confirmedById: opts.confirmedById } : {}),
         ...(opts.breakdown ?? {}),
       },
     });
-    credited = true;
+    if (claim.count === 0) return null;
+    const t = await tx.topUp.findUniqueOrThrow({ where: { id: topupId } });
+    await applyLedger(tx, {
+      userId: t.userId,
+      amount: t.lingotes,
+      type: "TOPUP",
+      refType: "topup",
+      refId: t.id,
+      memo: `${opts.memoLabel} $${(t.amountUsd / 100).toFixed(2)}`,
+    });
+    return t;
   });
-  if (credited) {
-    const topup = await db.topUp.findUnique({ where: { id: topupId }, include: { user: { select: { email: true } } } });
-    if (topup?.user?.email) {
-      const { subject, html } = topupApprovedEmail(topup.lingotes, topup.amountUsd);
-      void sendEmail({ to: topup.user.email, subject, html }).catch(() => {});
-    }
-  }
-  return credited;
+  if (!topup) return false;
+
+  const user = await db.user.findUnique({ where: { id: topup.userId }, select: { email: true } });
+  if (user?.email) void sendEmail({ to: user.email, ...topupApprovedEmail(topup.lingotes, topup.amountUsd) });
+  return true;
 }
