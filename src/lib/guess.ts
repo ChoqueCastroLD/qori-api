@@ -5,6 +5,7 @@
 import { bingoSnapshot, timelineOf } from "./bingoLive";
 import { COLUMNS, letterOf, type Column } from "./bingo";
 import { publishGuessed, publishGuesses } from "./liveRaffles";
+import { bingoLetterMs } from "./showTiming";
 
 export interface Guesser { /** The account or, signed out, the connection. */ key: string; userId: string | null; name: string | null; }
 interface Score { name: string; hits: number; streak: number; at: number; }
@@ -18,10 +19,6 @@ interface Table {
 export type Votes = Record<Column, number>;
 export interface TopGuesser { userId: string; nickname: string; hits: number; }
 
-/** When the page shows the letter, in ms after the ball comes out. MIRROR of the
- * site's bingo/clock.ts: before that, saying who got it right would spoil it. */
-const REVEAL = { letter: 1350, end: 5300 };
-const letterShows = (gapMs: number) => REVEAL.letter * Math.min(1, (gapMs * 0.78) / REVEAL.end);
 /** Too late to choose: the answer could arrive after the ball. */
 const CLOSES_MS = 200;
 const TELL_EVERY_MS = 400;
@@ -44,7 +41,7 @@ export async function castGuess(slug: string, who: Guesser, letter: Column, now 
   if (t.ball !== ball) {
     t.ball = ball; t.votes = new Map();
     const answer = letterOf(snap.game.ballOrder[ball - 1]), votes = t.votes, table = t;
-    setTimeout(() => settle(slug, table, ball, votes, answer), time.nextBallInMs + letterShows(snap.game.intervalSec * 1000) + 60).unref?.();
+    setTimeout(() => settle(slug, table, ball, votes, answer), time.nextBallInMs + bingoLetterMs(snap.game.intervalSec * 1000) + 60).unref?.();
   }
   t.votes.set(who.key, { who, letter });
   tell(slug, t);
@@ -58,6 +55,7 @@ function tell(slug: string, t: Table): void {
   setTimeout(() => { t.telling = false; publishGuesses(slug, { ball: t.ball, votes: tally(t) }); }, TELL_EVERY_MS).unref?.();
 }
 
+/** Its letter is on every screen by now: saying who got it right spoils nothing. */
 function settle(slug: string, t: Table, ball: number, votes: Table["votes"], answer: Column): void {
   if (tables.get(slug) !== t) return;
   const users: string[] = [];

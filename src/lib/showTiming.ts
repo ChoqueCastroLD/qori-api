@@ -84,3 +84,7 @@ export function showDurationMs(show: Pick<Show, "stages">): number {
   const stages = show.stages ?? [];
   return stages.reduce((acc, s, i) => acc + stageMs(s) + (i < stages.length - 1 ? GAP_MS : 0), 0) + OUTRO_MS;
 }
+
+/** A bingo ball shows its letter this long after coming out, and its reveal is
+ * squeezed when the next one is close behind. MIRROR of components/bingo/clock.ts. */
+export const bingoLetterMs = (gapMs: number): number => 1350 * Math.min(1, (gapMs * 0.78) / 5300);
