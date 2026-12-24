@@ -2,6 +2,7 @@
 // emerald accent, no emojis). The API key is read from env, never committed.
 import { escapeHtml } from "./html";
 import { makeScopedToken } from "./emailToken";
+import { isTestbot } from "./testbots";
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY ?? "";
 const RESEND_URL = process.env.RESEND_URL ?? "https://api.resend.com"; // overridable for local tests
@@ -36,6 +37,7 @@ async function post(path: string, body: unknown): Promise<boolean> {
 
 /** Send one email. Never throws; resolves false when it couldn't be sent. */
 export async function sendEmail(mail: Outgoing): Promise<boolean> {
+  if (isTestbot(mail.to)) return true;
   if (!RESEND_API_KEY) { console.warn("RESEND_API_KEY no configurada; email omitido:", mail.subject); return false; }
   return post("/emails", { from: EMAIL_FROM, ...mail });
 }
@@ -44,7 +46,8 @@ export async function sendEmail(mail: Outgoing): Promise<boolean> {
  * Send many emails using Resend's batch endpoint (100 per request), paced to
  * stay under its rate limit. Returns how many were accepted.
  */
-export async function sendBatch(mails: Outgoing[]): Promise<number> {
+export async function sendBatch(all: Outgoing[]): Promise<number> {
+  const mails = all.filter((m) => !isTestbot(m.to));
   if (!mails.length) return 0;
   if (!RESEND_API_KEY) { console.warn(`RESEND_API_KEY no configurada; ${mails.length} emails omitidos:`, mails[0].subject); return 0; }
   let sent = 0;

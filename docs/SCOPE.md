@@ -1,5 +1,7 @@
 # qori.cc — Alcance del producto
 
+> Documento de partida, de agosto de 2026. Sirve para entender por qué el producto es como es, no cómo funciona hoy: para eso están el [README](../README.md) y [FAIRNESS.md](FAIRNESS.md).
+
 Sitio de sorteos de **productos físicos** con boletos, **provably-fair**, para **LatAm**.
 Objetivo: producto completo y confiable, no un MVP recortado.
 

@@ -8,11 +8,11 @@ import { logAdmin } from "../../lib/adminLog";
 import { announcementEmail, promoTo, raffleEventPromoEmail, sendBatch, sendEmail, type Mail } from "../../lib/email";
 import { applyLedgerStandalone } from "../../lib/wallet";
 import { push } from "../../lib/push";
-import { TESTBOT_PREFIX } from "../../lib/testbots";
+import { REAL_USER } from "../../lib/testbots";
 import { safeNext } from "../../lib/redirect";
 
 const audience = () => db.user.findMany({
-  where: { emailAlerts: true, NOT: { email: { startsWith: TESTBOT_PREFIX } } }, select: { id: true, email: true },
+  where: { emailAlerts: true, ...REAL_USER }, select: { id: true, email: true },
 });
 const reach = async () => ({ emails: (await audience()).length, devices: await db.pushSubscription.count() });
 
@@ -60,7 +60,7 @@ export const adminOutreach = new Elysia({ name: "admin-outreach", prefix: "/admi
 
   // Gift lingotes to everyone. Safe to repeat: each user gets a `tag` once.
   .post("/gift-all", async ({ body, query, actor }) => {
-    const users = await db.user.findMany({ where: { NOT: { email: { startsWith: TESTBOT_PREFIX } } }, select: { id: true } });
+    const users = await db.user.findMany({ where: REAL_USER, select: { id: true } });
     const already = new Set((await db.ledgerEntry.findMany({ where: { refType: "promo", refId: body.tag }, select: { userId: true } })).map((l) => l.userId));
     const targets = users.filter((u) => !already.has(u.id));
     if (query.confirm !== "SEND") return { dryRun: true, users: targets.length, alreadyGifted: already.size, amount: body.lingotes, costUsd: (targets.length * body.lingotes) / 10, tag: body.tag };

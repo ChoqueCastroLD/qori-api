@@ -6,6 +6,7 @@ import { logAdmin } from "../../lib/adminLog";
 import { applyLedger } from "../../lib/wallet";
 import { publishChatDelete } from "../../lib/liveRaffles";
 import { cleanText } from "../../lib/chatFilter";
+import { REAL_USER } from "../../lib/testbots";
 
 export const findUser = (by: { email?: string; username?: string }) =>
   by.email ? db.user.findUnique({ where: { email: by.email.trim().toLowerCase() } })
@@ -19,7 +20,7 @@ export const adminUsers = new Elysia({ name: "admin-users", prefix: "/admin" })
   .get("/users", async ({ query }) => {
     const q = query.q?.trim();
     const like = (v: string) => ({ contains: v, mode: "insensitive" as const });
-    const where: Prisma.UserWhereInput = q ? { OR: [{ email: like(q) }, { nickname: like(q) }, { username: like(q) }, { name: like(q) }, { referralCode: q.toUpperCase() }] } : {};
+    const where: Prisma.UserWhereInput = q ? { ...REAL_USER, OR: [{ email: like(q) }, { nickname: like(q) }, { username: like(q) }, { name: like(q) }, { referralCode: q.toUpperCase() }] } : REAL_USER;
     const ipRows = await db.user.findMany({ where: { OR: [{ signupIp: { not: null } }, { lastIp: { not: null } }] }, select: { id: true, signupIp: true, lastIp: true } });
     const byIp = new Map<string, Set<string>>();
     for (const r of ipRows) for (const ip of new Set([r.signupIp, r.lastIp])) if (ip) byIp.set(ip, (byIp.get(ip) ?? new Set()).add(r.id));

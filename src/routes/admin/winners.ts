@@ -6,6 +6,7 @@ import { applyLedger } from "../../lib/wallet";
 import { newClaimCode } from "../../lib/claim";
 import { prizeClaimEmail, sendEmail } from "../../lib/email";
 import { isRevealing } from "../../lib/raffleView";
+import { REAL_USER } from "../../lib/testbots";
 
 const RAFFLE = {
   slug: true, title: true, prizeValue: true, drawnAt: true, legacy: true, winnersCount: true, kind: true, status: true,
@@ -16,7 +17,7 @@ const statusBody = t.Object({ prizeStatus: t.Union([t.Literal("PENDING"), t.Lite
 
 const loadAll = () => Promise.all([
   db.winner.findMany({ include: { raffle: { select: RAFFLE }, ticket: { select: { number: true } }, user: { select: USER } } }),
-  db.bingoWin.findMany({ include: { raffle: { select: RAFFLE }, card: { select: { seq: true } }, user: { select: USER } } }),
+  db.bingoWin.findMany({ where: { OR: [{ userId: null }, { user: REAL_USER }] }, include: { raffle: { select: RAFFLE }, card: { select: { seq: true } }, user: { select: USER } } }),
 ]);
 
 export const adminWinners = new Elysia({ name: "admin-winners", prefix: "/admin" })

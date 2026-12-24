@@ -1,95 +1,100 @@
-# qori.cc — Modelo de imparcialidad (provably-fair)
+# Cómo se decide un sorteo en qori
 
-Este documento es público y auditable. Describe **exactamente** cómo se decide
-el resultado de cada sorteo, de forma que cualquiera pueda reproducirlo. El
-código que lo implementa (`packages/fair`) es abierto: verifícalo tú mismo.
+Este documento es la especificación completa. Con ella y con los datos que
+publica cada sorteo, cualquiera puede repetirlo y llegar al mismo resultado.
 
-## Principio
+La seguridad no depende de esconder el código, que es abierto, sino de dos
+cosas: un secreto que fijamos **antes** de vender y un valor al azar que no
+existe hasta **después** de cerrar la lista de participantes.
 
-La seguridad **no** depende de ocultar el código, sino de un secreto (la semilla)
-y de una entropía pública futura que nadie controla. Es el mismo principio que
-TLS o Bitcoin (Kerckhoffs): algoritmo público, clave secreta.
+## Las cuatro piezas
 
-Ningún actor puede, por sí solo, conocer ni elegir el resultado:
-
-| Amenaza | Actor | Mitigación |
+| Pieza | Qué es | Cuándo se publica |
 |---|---|---|
-| Elegir quién gana | Operador (qori) | El resultado depende de entropía pública **futura** que el operador no controla |
-| Predecir/comprar el boleto ganador | Usuario | El resultado depende de una **semilla secreta** cuyo hash se publica, pero que se revela solo al final |
-| Alterar la lista de participantes | Operador | La **raíz Merkle** de todos los boletos entra en la entropía; cambiarla rompe la verificación |
+| `commitment` | `sha256(semilla)`, la huella de una semilla secreta de 256 bits | al abrir la venta |
+| `ticketsRoot` | la huella de la lista completa de participantes | al cerrar la venta |
+| `drandRound`, `drandValue` | el número y el valor de una ronda de [drand](https://drand.love) | la ronda, al cerrar; el valor lo emite drand segundos después |
+| `serverSeed` | la semilla | al terminar la transmisión |
 
-## Ciclo de un sorteo
+drand es una red pública de organizaciones independientes que emite un valor
+al azar cada 30 segundos, firmado entre todas. Nadie puede conocerlo antes ni
+elegirlo. Usamos su cadena original
+(`8990e7a9aaed2ffed73dbd7092123d6f289930540d7651336225dc172e51b2ce`).
 
-```
-1. ABRIR
-   serverSeed  = 256 bits aleatorios (CSPRNG)        [SECRETO]
-   commitment  = sha256(serverSeed)                  [PÚBLICO — se publica ya]
+## Paso a paso
 
-2. VENTA DE BOLETOS
-   Cada boleto: número único + dueño (+ comentario).
+1. **Abrir.** Se genera la semilla y se publica su huella.
+2. **Vender.** Cada ticket (o tarjeta de bingo) queda a nombre de su dueño.
+3. **Cerrar.** A la hora anunciada se sella la lista y se publica su huella:
 
-3. CERRAR VENTAS  (a la hora del sorteo T, tras posibles auto-extensiones)
-   ticketsRoot   = raízMerkle(boletos ordenados por número)   [PÚBLICO]
-   drandRound    = ronda de drand programada para el instante T   [número conocido de antemano]
-   drandValue    = aleatoriedad de esa ronda, con su firma        [PÚBLICO, aparece EXACTO en T]
-   publicEntropy = `${drandRound}:${drandValue}:${ticketsRoot}`
+   ```
+   sorteo:  sha256("número:dueño|número:dueño|…")      ordenado por número
+   bingo:   sha256("nº:números:dueño|nº:números:dueño|…")  ordenado por nº de tarjeta
+   ```
 
-4. SORTEO (el show)
-   digest = HMAC_SHA256(key = serverSeed, msg = publicEntropy)
-   → `digest` siembra un PRNG determinista (HMAC-DRBG por rehashing)
-   → del PRNG salen: ganador(es), orden de stages, orden de eliminación,
-     posición de bombas, pasos de la carrera, orden de dígitos, etc.
-   Todo el show es una FUNCIÓN determinista de (serverSeed, publicEntropy).
+   `dueño` es un identificador interno, sin datos personales. `números` son los
+   24 de la tarjeta, de menor a mayor y separados por comas. En ese mismo
+   momento queda fijada la ronda: **la primera que drand emita después**.
+4. **Sortear.** Cuando drand publica el valor:
 
-5. REVELAR  (al terminar el show)
-   Se publica serverSeed. Cualquiera comprueba:
-     a) sha256(serverSeed) == commitment         (la semilla es la comprometida)
-     b) recomputa el show completo y confirma ganador(es) y cada fase
-```
+   ```
+   digest = HMAC-SHA256(clave = semilla, mensaje = "ronda:valor:raíz")
+   ```
 
-## Por qué es a prueba de trampas
+   Todo lo demás es una consecuencia de `digest`.
+5. **Revelar.** Al terminar se publica la semilla.
 
-- **El operador no puede elegir el ganador:** se comprometió con `serverSeed`
-  *antes* de que existiera `beaconHash` (un bloque de Bitcoin futuro). No puede
-  buscar una semilla a medida porque ya está publicada, y no puede minar Bitcoin.
-- **Los usuarios no pueden predecir:** no conocen `serverSeed` (solo su hash, que
-  es irreversible), y `beaconHash` aún no existe cuando compran.
-- **Nadie puede alterar participantes:** `ticketsRoot` sella la lista exacta.
-- **Open source no debilita nada:** el atacante necesitaría la semilla real, no
-  el algoritmo.
+### Del digest al resultado
 
-## Por qué drand como faro (beacon)
+Los primeros 128 bits de `digest` inicializan el generador `sfc32`.
 
-Un show en vivo debe empezar a una hora exacta. El faro debe dar entropía
-impredecible que aparezca **justo** en ese segundo — ni antes (spoiler) ni
-después (espera).
+- **Sorteo.** Se simulan los juegos del show, uno tras otro, y ganan los tickets
+  que sobreviven a todos. Lo que se ve en pantalla es exactamente esa
+  simulación. Código: `src/show.ts`, función `generateShowV3`.
+- **Bingo.** Se barajan las 75 bolas (Fisher-Yates, tras descartar los primeros
+  15 valores del generador). Gana la tarjeta que se completa con la bola más
+  temprana; si son varias con la misma bola, el premio se reparte en partes
+  iguales. Código: `src/lib/bingo.ts`, función `ballOrder`.
 
-- **drand** (League of Entropy) emite aleatoriedad pública **cada 30 s en horario
-  fijo**. El número de ronda del instante T se conoce de antemano; su **valor**
-  aparece exactamente en T.
-- Cada ronda trae una **firma BLS** verificable contra la llave pública de drand
-  → auditable por cualquiera, sin confiar en qori.
-- Impredecible antes de T e imposible de controlar por el operador.
+## Quién podría hacer trampa, y por qué no puede
 
-### ¿Y Bitcoin?
-El problema de "primer bloque tras la hora T" es que el bloque aparece **minutos
-después** de T (bloques cada ~10 min, variable) → el show empezaría tarde y con
-espera de duración impredecible. Por eso **drand es el faro primario**.
+| Intento | Por qué falla |
+|---|---|
+| qori elige una semilla que le convenga | La semilla se fija al abrir, cuando no existen ni la lista ni el valor de drand. Cambiarla después rompe `commitment`. |
+| qori agrega, quita o cambia a alguien al ver el azar | La huella de la lista es pública antes de que drand emita el valor. Cambiar una entrada da otra huella. |
+| Alguien compra el ticket que va a ganar | Haría falta conocer la semilla y un valor de drand que todavía no existe. |
+| qori no realiza un sorteo cuyo resultado no le gusta | La ronda y la huella quedan publicadas al cerrar. Cancelar después de ese punto quedaría a la vista de todos. |
 
-Opcional: se puede **anclar además** al siguiente bloque de Bitcoin como
-referencia reconocible ("sellado también en BTC #X"), pero el resultado ya quedó
-fijado puntualmente por drand; Bitcoin sería solo un segundo testigo, no parte del
-cómputo del ganador (para no reintroducir la espera).
+Lo que este sistema **no** demuestra es que cada cuenta sea una persona distinta
+ni que un premio se haya entregado. Para lo primero vigilamos las cuentas que
+comparten conexión; lo segundo se resuelve con el código de canje de cada
+ganador.
 
-## Interacción con la auto-extensión (+24h)
+## Compruébalo
 
-Si no se alcanza el mínimo de boletos a la hora fijada, la hora se posterga +24h.
-La regla del beacon se ancla a la **hora final efectiva** del sorteo (la que quede
-tras las extensiones), y esa hora queda registrada públicamente en cada extensión.
+- En el sitio: [qori.cc/verificar](https://qori.cc/verificar). El cálculo corre en
+  tu navegador y el valor se le pide directamente a drand.
+- Con este repositorio y [Bun](https://bun.sh):
 
-## Reproducir un sorteo (verificación)
+  ```bash
+  bun install
+  bun scripts/verify.ts nombre-del-sorteo
+  bun scripts/verify.ts --all
+  ```
 
-Con estos valores publicados: `commitment`, `serverSeed` (revelado), `beaconHeight`,
-`beaconHash`, la lista de boletos (para recomputar `ticketsRoot`) y `winnersCount`,
-cualquiera corre el verificador (o el código de `packages/fair`) y obtiene
-bit-a-bit el mismo show y los mismos ganadores. Si algo no cuadra, hubo trampa.
+- Por tu cuenta, con los datos de `https://qori.cc/api/raffles/<slug>` y
+  `/raffles/<slug>/show` (sorteos) o `/raffles/<slug>/bingo/audit` (bingos).
+
+## Versiones
+
+Cada sorteo guarda la versión con la que se hizo (`fairness.version` y
+`fairness.showVersion`) y se verifica siempre con ella. Las anteriores no se
+modifican nunca.
+
+| | Desde | Qué cambia |
+|---|---|---|
+| `version` 1 | agosto de 2026 | La ronda de drand era la que correspondía a la hora de cierre anunciada. |
+| `version` 2 | diciembre de 2026 | La ronda es la primera posterior al sellado de la lista, así que la lista queda fijada antes de que exista el azar. |
+| `showVersion` 1 | agosto de 2026 | Primero se elegía a los ganadores y el show los revelaba. |
+| `showVersion` 2 | agosto de 2026 | Ganan los que sobreviven a los juegos. Desde 20 tickets; con menos usaba la 1. |
+| `showVersion` 3 | diciembre de 2026 | La misma idea para cualquier cantidad de tickets y de ganadores, y el orden de los puestos también sale del azar. |

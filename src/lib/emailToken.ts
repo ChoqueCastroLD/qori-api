@@ -2,7 +2,9 @@ import { hmacSha256Hex } from "../fair";
 
 // Stateless email-verification token: `${userId}.${exp}.${sig}` where
 // sig = HMAC(secret, `${userId}.${exp}`). No DB storage needed.
-const SECRET = process.env.EMAIL_SECRET || process.env.ADMIN_TOKEN || "dev-email-secret";
+// In production a missing secret must not become a guessable one: links would
+// stop working after a restart, which is noticed, instead of being forgeable.
+const SECRET = process.env.EMAIL_SECRET || process.env.ADMIN_TOKEN || (process.env.NODE_ENV === "production" ? crypto.randomUUID() : "dev-email-secret");
 const TTL_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
 
 export async function makeEmailToken(userId: string): Promise<string> {

@@ -9,6 +9,7 @@ import { getPayment } from "../../lib/mercadopago";
 import { getOrderBreakdown } from "../../lib/paypal";
 import { getStatusByCommerce as flowStatusByCommerce } from "../../lib/flow";
 import { findUser } from "./users";
+import { REAL_USER } from "../../lib/testbots";
 
 const MANUAL = ["CRYPTO", "YAPE", "PLIN", "TRANSFER"];
 const DAY = 86_400_000;
@@ -36,9 +37,9 @@ export const adminMoney = new Elysia({ name: "admin-money", prefix: "/admin" })
     const weekAgo = new Date(Date.now() - 7 * DAY);
     const publicRaffles = { legacy: false, status: { in: ["OPEN", "CLOSED", "DRAWING", "DRAWN"] as any } };
     const [users, verified, new7d, active7d, byStatus, tickets, cards, topups, orders, balance, drawn, offered, wins, bingoWins, pendingWins, pendingBingo, devices, optedOut] = await Promise.all([
-      db.user.count(),
-      db.user.count({ where: { emailVerified: { not: null } } }),
-      db.user.count({ where: { createdAt: { gte: weekAgo } } }),
+      db.user.count({ where: REAL_USER }),
+      db.user.count({ where: { ...REAL_USER, emailVerified: { not: null } } }),
+      db.user.count({ where: { ...REAL_USER, createdAt: { gte: weekAgo } } }),
       db.user.count({ where: { lastSeenAt: { gte: weekAgo } } }),
       db.raffle.groupBy({ by: ["status"], _count: { _all: true } }),
       db.ticket.count({ where: { ownerId: { not: null } } }),
@@ -50,9 +51,9 @@ export const adminMoney = new Elysia({ name: "admin-money", prefix: "/admin" })
       db.raffle.aggregate({ where: publicRaffles, _sum: { prizeValue: true }, _count: { _all: true } }),
       db.winner.count(), db.bingoWin.count(),
       db.winner.count({ where: { prizeStatus: "PENDING", userId: { not: null }, raffle: { legacy: false } } }),
-      db.bingoWin.count({ where: { prizeStatus: "PENDING" } }),
+      db.bingoWin.count({ where: { prizeStatus: "PENDING", user: REAL_USER } }),
       db.pushSubscription.count(),
-      db.user.count({ where: { emailAlerts: false } }),
+      db.user.count({ where: { ...REAL_USER, emailAlerts: false } }),
     ]);
     const revenue = topups._sum.amountUsd ?? 0, awarded = drawn._sum.prizeValue ?? 0;
     return {
@@ -72,8 +73,8 @@ export const adminMoney = new Elysia({ name: "admin-money", prefix: "/admin" })
   .get("/growth", async () => {
     const now = Date.now(), since = new Date(now - 30 * DAY);
     const [totalUsers, recent, ordersBy, topupsBy] = await Promise.all([
-      db.user.count(),
-      db.user.findMany({ where: { createdAt: { gte: since } }, select: { createdAt: true } }),
+      db.user.count({ where: REAL_USER }),
+      db.user.findMany({ where: { ...REAL_USER, createdAt: { gte: since } }, select: { createdAt: true } }),
       db.order.groupBy({ by: ["userId"], _count: { _all: true } }),
       db.topUp.groupBy({ by: ["userId"], where: { status: "PAID" }, _count: { _all: true }, _sum: { amountUsd: true } }),
     ]);

@@ -1,8 +1,7 @@
 // How long a show lasts, computed server-side so the site knows exactly when a
-// result stops being a spoiler. These are the same formulas the player uses to
-// animate each game: keep them in sync with qori-frontend/src/components/show/
-// {Rockets,Bombs,Roulette}Game.tsx and ShowPlayer.tsx (test/showTiming.test.ts
-// pins the numbers on both sides).
+// result stops being a spoiler. The player animates each game with the same
+// formulas (qori-frontend/src/components/show/timeline.ts); its script
+// scripts/check-mirror.mjs plays hundreds of shows on both and compares them.
 import type { Show, ShowStage } from "../show";
 
 /** Pause between two stages, and per elimination in the older step-based games. */

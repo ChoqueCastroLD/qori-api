@@ -125,6 +125,21 @@ export const raffles = new Elysia({ name: "raffles" })
     return { count: rows.length, totalTickets, hideCounts, participants };
   })
 
+  // What the caller holds here: enough to draw the buy panel in one request.
+  .get("/raffles/:slug/mine", async ({ params, user, set }) => {
+    if (!user) { set.status = 401; return { error: "unauthenticated" }; }
+    const raffle = await db.raffle.findUnique({ where: { slug: params.slug }, select: { id: true, kind: true } });
+    if (!raffle) { set.status = 404; return { error: "not_found" }; }
+    const where = { raffleId: raffle.id, ownerId: user.id };
+    const [numbers, paid] = await Promise.all([
+      raffle.kind === "BINGO"
+        ? db.bingoCard.findMany({ where, select: { seq: true }, orderBy: { seq: "asc" } }).then((r) => r.map((x) => x.seq))
+        : db.ticket.findMany({ where, select: { number: true }, orderBy: { number: "asc" } }).then((r) => r.map((x) => x.number)),
+      db.topUp.count({ where: { userId: user.id, status: "PAID" } }),
+    ]);
+    return { numbers, hasPaid: paid > 0, balance: user.balance, canBuy: user.canBuy };
+  })
+
   // The generated show plus the canonical participant list (animation, replay
   // and verification). ownerId is an opaque id: with it anyone can rebuild the
   // published root of the list.

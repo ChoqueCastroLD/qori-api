@@ -52,6 +52,18 @@ describe("show v3", () => {
     assertSound(show, 500, 40);
   });
 
+  test("whatever games an admin picks, the revolver only appears in the final and never crowded", async () => {
+    const sets: [GameType[], GameType][] = [
+      [["ROULETTE"], "ROULETTE"], [["ROCKETS"], "ROCKETS"], [["BOMBS"], "BOMBS"], [["ROCKETS", "ROULETTE"], "ROCKETS"],
+      [["BOMBS", "ROULETTE"], "BOMBS"], [["ROCKETS", "BOMBS", "ROULETTE"], "BOMBS"], [["ELIMINATION", "SQUID"], "SQUID"],
+    ];
+    for (const [games, finale] of sets) for (const N of [2, 9, 30, 400]) for (const W of [1, 6]) {
+      const show = generateShowV3({ digest: await digest(`${games}/${N}`), ticketCount: N, winnersCount: W, games, finale });
+      assertSound(show, N, Math.min(W, N));
+      for (const st of show.stages) if (st.game === "ROULETTE") { expect(st.isFinale).toBe(true); expect(st.aliveBefore.length).toBeLessThanOrEqual(MAX_RING); }
+    }
+  });
+
   test("is deterministic and depends on the digest", async () => {
     const o = { ticketCount: 80, winnersCount: 3, games: GAMES, finale: "ROULETTE" as GameType };
     const a = generateShowV3({ ...o, digest: await digest("x") });

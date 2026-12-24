@@ -506,9 +506,11 @@ export function generateShowV3(opts: {
   const finale: GameType = wanted === "ROULETTE" && finalists > MAX_RING ? "ROCKETS" : wanted;
 
   // Warm-up games share the cut down to the finalists; a game with nothing to
-  // cut is skipped instead of being shown empty.
+  // cut is skipped instead of being shown empty. The revolver is only ever a
+  // final, and there is always a warm-up, so its ring never holds a crowd.
   const toCut = N - finalists;
-  const warmups = games.filter((g) => g !== wanted).slice(0, toCut);
+  const others = games.filter((g) => g !== wanted && g !== "ROULETTE");
+  const warmups: GameType[] = (others.length ? others : [wanted === "ROCKETS" ? "BOMBS" : "ROCKETS"] as GameType[]).slice(0, toCut);
   const stages: ShowStage[] = [];
   let alive = Array.from({ length: N }, (_, i) => i);
   let left = toCut;
@@ -526,7 +528,6 @@ export function generateShowV3(opts: {
     left -= take;
     play(game, false, alive.length - take);
   });
-  // With no warm-up games selected the final does the whole job.
   play(finale, true, W);
 
   return { ticketCount: N, winnersCount: W, winners: shuffle(rng, alive), stages };
