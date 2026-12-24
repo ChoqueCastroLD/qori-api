@@ -5,6 +5,7 @@ import { adminOnly } from "./guard";
 import { logAdmin } from "../../lib/adminLog";
 import { applyLedger } from "../../lib/wallet";
 import { publishChatDelete } from "../../lib/liveRaffles";
+import { forgetChat } from "../chat";
 import { cleanText } from "../../lib/chatFilter";
 import { REAL_USER } from "../../lib/testbots";
 
@@ -105,6 +106,7 @@ export const adminUsers = new Elysia({ name: "admin-users", prefix: "/admin" })
     const m = await db.chatMessage.findUnique({ where: { id: params.id }, include: { raffle: { select: { slug: true } } } });
     if (!m) { set.status = 404; return { error: "not_found" }; }
     await db.chatMessage.delete({ where: { id: m.id } });
+    forgetChat();
     publishChatDelete(m.raffle.slug, m.id);
     logAdmin(actor, "chat.delete", m.raffle.slug, { nickname: m.nickname, text: m.text });
     return { ok: true };

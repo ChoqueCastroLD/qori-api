@@ -7,9 +7,9 @@ import { auth } from "./routes/auth";
 import { me } from "./routes/me";
 import { buy } from "./routes/buy";
 import { topups } from "./routes/topups";
-import { raffles } from "./routes/raffles";
+import { publicRaffles, raffles } from "./routes/raffles";
 import { bingo } from "./routes/bingo";
-import { chat } from "./routes/chat";
+import { chat, publicChat } from "./routes/chat";
 import { live } from "./routes/live";
 import { verify } from "./routes/verify";
 import { community } from "./routes/community";
@@ -48,6 +48,8 @@ export const app = new Elysia({ prefix: "/api" })
     if (!dbOk) set.status = 503;
     return { ok: dbOk, service: "qori-api", version: VERSION, drawLoopAgeSec: drawLoopAge(), sockets: connectionCount() };
   })
+  .use(publicRaffles)
+  .use(publicChat)
   .use(auth)
   .use(me)
   .use(buy)

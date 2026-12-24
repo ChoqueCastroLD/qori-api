@@ -4,6 +4,7 @@ import { withUser } from "./auth";
 import { suertudoSet, isSuertudo } from "../lib/suertudo";
 import { limited, LIMITS } from "../lib/rateLimit";
 import { publishChat } from "../lib/liveRaffles";
+import { memoBy } from "../lib/memo";
 import { cleanText, hasForeignLink, maskOffensive } from "../lib/chatFilter";
 import { revealEndsAt } from "../lib/raffleView";
 
@@ -29,32 +30,40 @@ function chatClosesAt(r: ChatRaffle): Date | null {
 
 const PUBLIC_MESSAGE = { id: true, userId: true, nickname: true, avatarUrl: true, text: true, ticketNumbers: true, createdAt: true } as const;
 
-export const chat = new Elysia({ name: "chat" })
-  .use(withUser)
+async function history(slug: string, since: Date | null) {
+  const raffle = await db.raffle.findUnique({ where: { slug }, select: CHAT_RAFFLE });
+  if (!raffle || raffle.status === "DRAFT") return null;
+  const messages = await db.chatMessage.findMany({
+    where: { raffleId: raffle.id, ...(since ? { createdAt: { gt: since } } : {}) },
+    orderBy: { createdAt: "desc" },
+    take: 100,
+    select: PUBLIC_MESSAGE,
+  });
+  const lucky = await suertudoSet(messages.map((m) => m.userId));
+  return { messages: messages.reverse().map((m) => ({ ...m, suertudo: !!m.userId && lucky.has(m.userId) })), closesAt: chatClosesAt(raffle) };
+}
+/** What everybody asks for on the way in. Forgotten on every new message, so
+ * nobody comes in without the one that was sent a moment before. */
+const lately = memoBy(1000, (slug) => history(slug, null));
+export const forgetChat = (): void => lately.clear();
+
+/** Reading needs no account: registered before the session, like the raffles. */
+export const publicChat = new Elysia({ name: "public-chat" })
   // Recent messages, or only those after a timestamp (reconnects).
   .get(
     "/raffles/:slug/chat",
     async ({ params, query, set }) => {
-      const raffle = await db.raffle.findUnique({ where: { slug: params.slug }, select: CHAT_RAFFLE });
-      if (!raffle || raffle.status === "DRAFT") { set.status = 404; return { messages: [], closesAt: null, closed: true }; }
       const after = query.after ? new Date(query.after) : null;
       const since = after && !Number.isNaN(after.getTime()) ? after : null;
-      const messages = await db.chatMessage.findMany({
-        where: { raffleId: raffle.id, ...(since ? { createdAt: { gt: since } } : {}) },
-        orderBy: { createdAt: "desc" },
-        take: 100,
-        select: PUBLIC_MESSAGE,
-      });
-      const closesAt = chatClosesAt(raffle);
-      const lucky = await suertudoSet(messages.map((m) => m.userId));
-      return {
-        messages: messages.reverse().map((m) => ({ ...m, suertudo: !!m.userId && lucky.has(m.userId) })),
-        closesAt: closesAt ? closesAt.toISOString() : null,
-        closed: !!closesAt && Date.now() > closesAt.getTime(),
-      };
+      const h = since ? await history(params.slug, since) : await lately(params.slug);
+      if (!h) { set.status = 404; return { messages: [], closesAt: null, closed: true }; }
+      return { messages: h.messages, closesAt: h.closesAt?.toISOString() ?? null, closed: !!h.closesAt && Date.now() > h.closesAt.getTime() };
     },
     { query: t.Object({ after: t.Optional(t.String({ maxLength: 40 })) }) },
-  )
+  );
+
+export const chat = new Elysia({ name: "chat" })
+  .use(withUser)
   // Post a message (auth required). Everyone in the room gets it over the socket.
   .post(
     "/raffles/:slug/chat",
@@ -85,6 +94,7 @@ export const chat = new Elysia({ name: "chat" })
         select: PUBLIC_MESSAGE,
       });
       const message = { ...msg, suertudo: await isSuertudo(user.id) };
+      forgetChat();
       publishChat(raffle.slug, message);
       return { message };
     },

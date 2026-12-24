@@ -1,17 +1,18 @@
-// Tiny shared cache for the public raffles list (GET /raffles). Kept in its own
-// module so any mutation (a sale, an admin edit, a draw) can bust it.
-import type { PublicRaffle } from "./raffleView";
+// When a draw starts, everybody watching asks for the same raffle in the same
+// second. What is public and equal for all is computed once and shared, and any
+// change (a sale, an admin edit, a draw) forgets all of it at once.
+import { memoBy } from "./memo";
 
-export const RAFFLES_TTL_MS = 5000;
+const caches: { clear(): void }[] = [];
 
-let cache: { at: number; data: PublicRaffle[] } | null = null;
-
-export function getRafflesCache(): PublicRaffle[] | null {
-  return cache && Date.now() - cache.at < RAFFLES_TTL_MS ? cache.data : null;
+/** A shared answer derived from the raffles, by slug. Never put in it anything
+ * that depends on who is asking. */
+export function raffleCache<T>(ttlMs: number, fn: (slug: string) => Promise<T>) {
+  const cache = memoBy(ttlMs, fn);
+  caches.push(cache);
+  return cache;
 }
-export function setRafflesCache(data: PublicRaffle[]): void {
-  cache = { at: Date.now(), data };
-}
+
 export function bustRafflesCache(): void {
-  cache = null;
+  for (const c of caches) c.clear();
 }
