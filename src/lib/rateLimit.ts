@@ -55,6 +55,7 @@ export const LIMITS = {
   uploadPerUser: { max: 15, windowMs: 60 * MIN },
   chatPerUser: { max: 20, windowMs: MIN },
   reactPerUser: { max: 30, windowMs: 10_000 },
+  guessPerUser: { max: 15, windowMs: 10_000 },
   editPerUser: { max: 60, windowMs: MIN },
   lookupPerIp: { max: 40, windowMs: MIN },
   verifyPerIp: { max: 40, windowMs: MIN },

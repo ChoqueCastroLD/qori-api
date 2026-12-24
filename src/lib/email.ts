@@ -207,13 +207,14 @@ export function closingSoonEmail(r: { title: string; slug: string; closesAt: Dat
   };
 }
 
-export function startingSoonEmail(r: { title: string; slug: string }): Mail {
+export function startingSoonEmail(r: { title: string; slug: string; kind: string }): Mail {
+  const bingo = r.kind === "BINGO", title = `<strong style="color:${INK}">${e(r.title)}</strong>`;
   return {
     subject: `Empieza en minutos: ${r.title}`,
     html: template({
-      heading: "Tu sorteo empieza en unos minutos",
-      body: `Entra a <strong style="color:${INK}">${e(r.title)}</strong> y deja la página abierta: el show arranca solo, al mismo tiempo para todos.`,
-      cta: { label: "Entrar ahora", url: `${WEB_ORIGIN}/sorteos/${r.slug}` },
+      heading: `Tu ${bingo ? "bingo" : "sorteo"} empieza en unos minutos`,
+      body: bingo ? `La sala de ${title} ya está abierta. Ven a tu asiento, saluda y deja la página abierta: las bolas salen solas, al mismo tiempo para todos.` : `Entra a ${title} y deja la página abierta: el show arranca solo, al mismo tiempo para todos.`,
+      cta: { label: bingo ? "Entrar a la sala" : "Entrar ahora", url: `${WEB_ORIGIN}/${bingo ? "bingo" : "sorteos"}/${r.slug}` },
     }),
   };
 }

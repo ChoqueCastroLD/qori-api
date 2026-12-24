@@ -14,6 +14,7 @@ import { payReferral } from "../lib/referrals";
 import { sendEmail, purchaseEmail } from "../lib/email";
 import { cleanText, maskOffensive } from "../lib/chatFilter";
 import { countBots } from "../lib/testbots";
+import { guessState } from "../lib/guess";
 import { ballOf, ballsOut, bingoSnapshot, bustBingo, intervalOf, progressAt, timelineOf } from "../lib/bingoLive";
 import { generateCard, cardToCols, colsToCard, cardKey, colsKey, validateCols, type BingoCols } from "../lib/bingo";
 
@@ -215,6 +216,8 @@ export const bingo = new Elysia({ name: "bingo" })
       currentBall: last != null ? ballOf(last) : null,
       nextBallInSec: Math.ceil(time.nextBallInMs / 1000),
       nextBallInMs: time.nextBallInMs,
+      lastBallAt: time.lastBallAt,
+      guess: game && time.status === "drawing" ? guessState(raffle.slug, game.startsAt, time.revealed + 1, user?.id ?? null) : null,
       prize: { title: raffle.title, description: raffle.description, valueUsd: raffle.prizeValue / 100, imageUrl: raffle.images?.[0] ?? "" },
       meta: {
         ticketPrice: raffle.ticketPrice,

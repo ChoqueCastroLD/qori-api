@@ -38,14 +38,15 @@ const PUBLIC_MESSAGE = { id: true, userId: true, nickname: true, avatarUrl: true
 async function history(slug: string, since: Date | null) {
   const raffle = await db.raffle.findUnique({ where: { slug }, select: CHAT_RAFFLE });
   if (!raffle || raffle.status === "DRAFT") return null;
+  const closesAt = chatClosesAt(raffle);
   const messages = await db.chatMessage.findMany({
     where: { raffleId: raffle.id, ...(since ? { createdAt: { gt: since } } : {}) },
     orderBy: { createdAt: "desc" },
-    take: 100,
+    take: closesAt && Date.now() > closesAt.getTime() ? 500 : 100, // replays are watched with the whole conversation
     select: PUBLIC_MESSAGE,
   });
   const lucky = await suertudoSet(messages.map((m) => m.userId));
-  return { messages: messages.reverse().map((m) => ({ ...m, ticketNumbers: tellNumbers(raffle, m.ticketNumbers), suertudo: !!m.userId && lucky.has(m.userId) })), closesAt: chatClosesAt(raffle) };
+  return { messages: messages.reverse().map((m) => ({ ...m, ticketNumbers: tellNumbers(raffle, m.ticketNumbers), suertudo: !!m.userId && lucky.has(m.userId) })), closesAt };
 }
 /** What everybody asks for on the way in. Forgotten on every new message, so
  * nobody comes in without the one that was sent a moment before. */

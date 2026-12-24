@@ -189,7 +189,7 @@ export const publicRaffles = new Elysia({ name: "public-raffles" })
     }
     set.headers["cache-control"] = "public, max-age=300";
     return {
-      raffle: { slug: raffle.slug, title: raffle.title, prizeUsd: raffle.prizeValue / 100, intervalSec: raffle.bingoGame?.intervalSec ?? 18 },
+      raffle: { slug: raffle.slug, title: raffle.title, prizeUsd: raffle.prizeValue / 100, intervalSec: raffle.bingoGame?.intervalSec ?? 18, startsAt: raffle.bingoGame?.startsAt ?? null },
       fairness: pub.fairness,
       balls: ballOrder(raffle.drawDigest),
       players: [...players.values()],

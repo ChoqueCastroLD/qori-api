@@ -9,7 +9,7 @@
 import type { BingoGame, Raffle } from "@prisma/client";
 import { db } from "../db";
 import { suertudoSet } from "./suertudo";
-import { letterOf, type BingoCols, type Column } from "./bingo";
+import { colsToCard, letterOf, type BingoCard, type BingoCols, type Column } from "./bingo";
 import { bingoInterval } from "./draw";
 
 export interface CardRow { id: string; seq: number; ownerId: string; cols: BingoCols; }
@@ -17,6 +17,8 @@ interface Owner { id: string; nickname: string | null; username: string | null; 
 export interface PublicBingoWinner {
   userId: string | null; nickname: string; username: string | null; avatarUrl: string | null;
   shareUsd: number; cards: number; message: string | null;
+  /** The card that won. */
+  card: ({ seq: number } & BingoCard) | null;
 }
 
 interface Snapshot {
@@ -68,7 +70,7 @@ async function load(slug: string): Promise<Snapshot | null> {
     raffle.status === "DRAWN"
       ? db.bingoWin.findMany({
           where: { raffleId: raffle.id }, orderBy: { position: "asc" },
-          select: { id: true, userId: true, shareUsd: true, user: { select: { nickname: true, username: true, avatarUrl: true } }, card: { select: { comment: true } } },
+          select: { id: true, userId: true, shareUsd: true, user: { select: { nickname: true, username: true, avatarUrl: true } }, card: { select: { comment: true, seq: true, cols: true } } },
         })
       : [],
   ]);
@@ -83,6 +85,7 @@ async function load(slug: string): Promise<Snapshot | null> {
       userId: w.userId, nickname: w.user?.nickname ?? w.user?.username ?? "Ganador", username: w.user?.username ?? null,
       avatarUrl: w.user?.avatarUrl ?? null, cents: w.shareUsd, shareUsd: 0,
       cards: w.userId ? cards.filter((c) => c.ownerId === w.userId).length : 1, message: note,
+      card: w.card ? { seq: w.card.seq, ...colsToCard(w.card.cols as unknown as BingoCols) } : null,
     });
   }
   const { bingoGame, ...rest } = raffle;
@@ -125,12 +128,14 @@ export interface Timeline {
   revealed: number; // balls out so far
   total: number; // balls until someone wins
   nextBallInMs: number;
+  /** When the last ball came out; before the first one, when the game started. */
+  lastBallAt: number;
 }
 
 /** Where the reveal is right now. The draw stops at the winning ball. */
 export function timelineOf(snap: Pick<Snapshot, "game" | "raffle">, now = Date.now()): Timeline {
   const g = snap.game;
-  if (!g) return { status: snap.raffle.status === "DRAWN" ? "finished" : "waiting", revealed: 0, total: 0, nextBallInMs: 0 };
+  if (!g) return { status: snap.raffle.status === "DRAWN" ? "finished" : "waiting", revealed: 0, total: 0, nextBallInMs: 0, lastBallAt: 0 };
   const step = g.intervalSec * 1000;
   const total = g.endsAt
     ? Math.min(g.ballOrder.length, Math.max(1, Math.round((g.endsAt.getTime() - g.startsAt.getTime()) / step)))
@@ -138,7 +143,7 @@ export function timelineOf(snap: Pick<Snapshot, "game" | "raffle">, now = Date.n
   const elapsed = now - g.startsAt.getTime();
   const revealed = Math.max(0, Math.min(Math.floor(elapsed / step), total));
   const finished = revealed >= total;
-  return { status: finished ? "finished" : "drawing", revealed, total, nextBallInMs: finished ? 0 : step - (((elapsed % step) + step) % step) };
+  return { status: finished ? "finished" : "drawing", revealed, total, nextBallInMs: finished ? 0 : step - (((elapsed % step) + step) % step), lastBallAt: g.startsAt.getTime() + revealed * step };
 }
 
 const LETTERS: Column[] = ["B", "I", "N", "G", "O"];

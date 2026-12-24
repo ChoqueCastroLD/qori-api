@@ -35,6 +35,8 @@ export async function forgetReminders(raffleId: string): Promise<void> {
 }
 
 const page = (r: { slug: string }) => `/sorteos/${r.slug}`;
+/** Where to watch it: a bingo has its own hall, open from before it starts. */
+const seat = (r: { slug: string; kind: string }) => (r.kind === "BINGO" ? `/bingo/${r.slug}` : page(r));
 const toAll = (people: Person[], mail: { subject: string; html: string }): Outgoing[] => people.map((p) => ({ to: p.email, ...mail }));
 
 export async function notifyClosingSoon(r: Raffle, minutesLeft: number): Promise<void> {
@@ -44,8 +46,8 @@ export async function notifyClosingSoon(r: Raffle, minutesLeft: number): Promise
 export async function notifyStartingSoon(r: Raffle): Promise<void> {
   const people = await participants(r);
   await push(people.map((p) => p.id), {
-    title: "Tu sorteo empieza en 5 minutos", body: `${r.title}. Entra y déjalo abierto: arranca solo.`,
-    url: page(r), image: r.images[0] ?? null, tag: `raffle-${r.slug}`,
+    ...(r.kind === "BINGO" ? { title: "Tu bingo empieza en 5 minutos", body: `${r.title}. La sala ya está abierta: ven a tu asiento.` } : { title: "Tu sorteo empieza en 5 minutos", body: `${r.title}. Entra y déjalo abierto: arranca solo.` }),
+    url: seat(r), image: r.images[0] ?? null, tag: `raffle-${r.slug}`,
   }, 600);
   await sendBatch(toAll(people, startingSoonEmail(r)));
 }
@@ -55,7 +57,7 @@ export async function notifyLive(r: Raffle): Promise<void> {
   const people = await participants(r);
   await push(people.map((p) => p.id), {
     title: "En vivo ahora", body: `${r.title} acaba de empezar.`,
-    url: r.kind === "BINGO" ? `/bingo/${r.slug}` : page(r), image: r.images[0] ?? null, tag: `raffle-${r.slug}`,
+    url: seat(r), image: r.images[0] ?? null, tag: `raffle-${r.slug}`,
   }, 600);
 }
 

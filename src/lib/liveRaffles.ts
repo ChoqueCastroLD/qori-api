@@ -9,15 +9,23 @@
  * the raw one is the only stable identity to key by. */
 export interface RawSocket { send(data: string): unknown; close(code?: number, reason?: string): void; }
 
-interface Client { userId: string | null; room: string | null; }
+interface Client {
+  /** Tells apart two visitors without an account. */
+  id: number;
+  userId: string | null; name: string | null;
+  /** Not allowed to address others. */
+  muted: boolean;
+  room: string | null;
+}
+let nextId = 1;
 
 const clients = new Map<RawSocket, Client>();
 const rooms = new Map<string, Set<RawSocket>>();
 const MAX_CLIENTS = 20_000;
 
-export function addClient(raw: RawSocket, userId: string | null): boolean {
+export function addClient(raw: RawSocket, user: { id: string; nickname: string | null; canChat: boolean } | null): boolean {
   if (clients.size >= MAX_CLIENTS) return false;
-  clients.set(raw, { userId, room: null });
+  clients.set(raw, { id: nextId++, userId: user?.id ?? null, name: user?.nickname ?? null, muted: user?.canChat === false, room: null });
   return true;
 }
 
@@ -84,8 +92,16 @@ export function publishChat(slug: string, message: unknown): void {
 export function publishChatDelete(slug: string, id: string): void {
   room(slug, { t: "chat-del", slug, id });
 }
-export function publishReaction(slug: string, emoji: string, userId: string | null): void {
-  room(slug, { t: "react", slug, emoji, userId });
+/** An emoji thrown into the hall, or at somebody. */
+export function publishReaction(slug: string, emoji: string, userId: string | null, to: string | null = null): void {
+  room(slug, { t: "react", slug, emoji, userId, to });
+}
+/** How the hall is guessing the next letter of a bingo, and how it went. */
+export function publishGuesses(slug: string, g: { ball: number; votes: Record<string, number> }): void {
+  room(slug, { t: "guesses", slug, ...g });
+}
+export function publishGuessed(slug: string, g: { ball: number; right: number; total: number; users: string[]; top: unknown[] }): void {
+  room(slug, { t: "guessed", slug, ...g });
 }
 
 // Viewer counts change on every join/leave: coalesce to one message per second.
