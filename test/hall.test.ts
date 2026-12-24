@@ -114,4 +114,10 @@ describe.skipIf(!HAS_DB)("in the bingo hall", () => {
     expect(end.lastBallAt).toBe(game.endsAt!.getTime());
     expect(Date.parse((await get(`/raffles/${over.slug}/bingo/audit`)).body.raffle.startsAt)).toBe(game.startsAt.getTime());
   });
+
+  test("an old message goes through today's filter before a replay shows it", async () => {
+    const ana = await makeUser({ nickname: "Ana" }), g = await playing([ana.id], 75, 1000);
+    await db.chatMessage.create({ data: { raffleId: g.id, userId: ana.id, nickname: "Ana", text: "Putos, amañado", ticketNumbers: [] } });
+    expect((await get(`/raffles/${g.slug}/chat`)).body.messages.map((m: any) => m.text)).toEqual(["*****, amañado"]);
+  });
 });
