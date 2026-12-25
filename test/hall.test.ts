@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { app, db, get, HAS_DB, makeRaffle, makeUser, resetDb } from "./helpers";
+import { app, db, get, HAS_DB, makeRaffle, makeUser, post, resetDb } from "./helpers";
 import { ballOrder, cardKey, cardToCols, completionIndex, generateCard, letterOf, rngFromHex, type Column } from "../src/lib/bingo";
 import { bustBingo } from "../src/lib/bingoLive";
 import { castGuess } from "../src/lib/guess";
@@ -94,10 +94,37 @@ describe.skipIf(!HAS_DB)("in the bingo hall", () => {
     x.send({ t: "react", emoji: "🔥", to: ana.id });
     visitor.send({ t: "react", emoji: "🎉" }); // needs an account
     a.send({ t: "react", emoji: "💩" }); // not one of ours
-    await until(() => visitor.of("react")[1]);
-    await sleep(60);
-    expect(visitor.of("react").map(({ emoji, userId, to }) => ({ emoji, userId, to }))).toEqual([{ emoji: "🍀", userId: ana.id, to: troll.id }, { emoji: "🔥", userId: troll.id, to: null }]);
+    await until(() => visitor.of("reacts").flatMap((e) => e.list)[1]);
+    await sleep(260);
+    expect(visitor.of("reacts").flatMap((e) => e.list)).toEqual([{ emoji: "🍀", userId: ana.id, to: troll.id }, { emoji: "🔥", userId: troll.id, to: null }]);
     for (const c of [a, x, visitor]) c.close();
+  });
+
+  test("a crowd throwing emojis is told in a few messages, and calm comes back", async () => {
+    const people = await Promise.all(Array.from({ length: 12 }, () => makeUser())), g = await playing([people[0].id], 3, 5000);
+    const hall = await Promise.all(people.map((p) => inHall(g.slug, p))), visitor = await inHall(g.slug);
+    for (const h of hall) for (let i = 0; i < 20; i++) h.send({ t: "react", emoji: "🎉" }); // 240 at once
+    await until(() => visitor.of("reacts")[1]);
+    await sleep(700);
+    const told = visitor.of("reacts"), all = told.flatMap((e) => e.list);
+    expect(told.length).toBeLessThanOrEqual(5);
+    expect(told[0].list.length).toBe(1); // the first one doesn't wait
+    expect(Math.max(...told.map((e) => e.list.length))).toBeLessThanOrEqual(24);
+    expect(all.length).toBeGreaterThan(20);
+    // Everything is quiet again: the next one is alone and immediate.
+    const at = Date.now();
+    hall[0].send({ t: "react", emoji: "🍀" });
+    const last = await until(() => visitor.of("reacts").find((e) => e.list[0].emoji === "🍀"));
+    expect(last.list).toEqual([{ emoji: "🍀", userId: people[0].id, to: null }]);
+    expect(last.at - at).toBeLessThan(150);
+    for (const c of [...hall, visitor]) c.close();
+  });
+
+  test("whoever waits in the hall learns that the raffle was paused", async () => {
+    const r = await makeRaffle({ kind: "BINGO", ticketPrice: 0, games: [], finale: null }), admin = await makeUser({ role: "ADMIN" });
+    expect((await get(`/raffles/${r.slug}/bingo`)).body.meta).toMatchObject({ raffleStatus: "OPEN", blocked: false });
+    expect((await post(`/admin/raffles/${r.id}/block`, { blocked: true, reason: "revisión" }, { as: admin })).status).toBe(200);
+    expect((await get(`/raffles/${r.slug}/bingo`)).body.meta).toMatchObject({ raffleStatus: "OPEN", blocked: true });
   });
 
   test("the hall knows when the last ball came out, and the winning card only at the end", async () => {

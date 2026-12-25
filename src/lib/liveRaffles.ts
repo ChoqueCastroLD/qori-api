@@ -93,8 +93,25 @@ export function publishChatDelete(slug: string, id: string): void {
   room(slug, { t: "chat-del", slug, id });
 }
 /** An emoji thrown into the hall, or at somebody. */
+interface Thrown { emoji: string; userId: string | null; to: string | null; }
+/** The first one goes at once. When a crowd holds the button down, the rest
+ * travel together a few times a second, up to what a screen can show: one
+ * message per emoji and person would be tens of thousands a second. */
+const THROWN_EVERY_MS = 200, THROWN_MAX = 24;
+const thrown = new Map<string, Thrown[]>();
 export function publishReaction(slug: string, emoji: string, userId: string | null, to: string | null = null): void {
-  room(slug, { t: "react", slug, emoji, userId, to });
+  const waiting = thrown.get(slug), one = { emoji, userId, to };
+  if (!waiting) { thrown.set(slug, []); tellThrown(slug, [one]); }
+  else if (waiting.length < THROWN_MAX) waiting.push(one);
+}
+function tellThrown(slug: string, list: Thrown[]): void {
+  room(slug, { t: "reacts", slug, list });
+  setTimeout(() => {
+    const more = thrown.get(slug)!;
+    if (!more.length) return void thrown.delete(slug);
+    thrown.set(slug, []);
+    tellThrown(slug, more);
+  }, THROWN_EVERY_MS).unref?.();
 }
 /** How the hall is guessing the next letter of a bingo, and how it went. */
 export function publishGuesses(slug: string, g: { ball: number; votes: Record<string, number> }): void {

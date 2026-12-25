@@ -229,6 +229,7 @@ export const bingo = new Elysia({ name: "bingo" })
         playersCount: participants.length,
         closesAt: raffle.closesAt,
         raffleStatus: raffle.status,
+        blocked: raffle.blocked, // paused: nobody waits in its hall
         startsAt: game?.startsAt ?? null,
         intervalSec: intervalOf(snap),
       },
