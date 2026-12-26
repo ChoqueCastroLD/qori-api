@@ -51,7 +51,7 @@ async function history(slug: string, since: Date | null) {
   const ids = messages.map((m) => m.userId), [lucky, looks] = await Promise.all([suertudoSet(ids), looksOf(ids)]);
   // Masked when it was sent, too, but some are older than today's filter and
   // replays bring them back in full view.
-  return { messages: messages.reverse().map((m) => ({ ...m, text: maskOffensive(m.text), ticketNumbers: tellNumbers(raffle, m.ticketNumbers), suertudo: !!m.userId && lucky.has(m.userId), look: looks.get(m.userId ?? "") })), closesAt };
+  return { messages: messages.reverse().map((m) => ({ ...m, text: maskOffensive(m.text), sticker: (capibaraOn() && m.sticker) || undefined /* off: its name says it in words */, ticketNumbers: tellNumbers(raffle, m.ticketNumbers), suertudo: !!m.userId && lucky.has(m.userId), look: looks.get(m.userId ?? "") })), closesAt };
 }
 /** What everybody asks for on the way in. Forgotten on every new message, so
  * nobody comes in without the one that was sent a moment before. */

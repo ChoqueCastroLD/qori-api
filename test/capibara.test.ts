@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { call, capibara, db, get, HAS_DB, makeRaffle, makeUser, mailbox, post, resetDb, type Reply } from "./helpers";
 import { lookOf, looksOf } from "../src/lib/looks";
+import { forgetChat } from "../src/routes/chat";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const ULTRA = { nivel: "ultra", meses: 14, marco: null, estilo: { letra: "gotica", efecto: "oro", marco: "dragon", placa: "castillo", acento: "#FF8800", tema: "dorado" }, foto: null };
@@ -160,6 +161,9 @@ describe.skipIf(!HAS_DB)("coming in with Capibara Traductor", () => {
     expect((await send(ana, { sticker: "capi-v1/fiesta" })).body.message).toMatchObject({ sticker: "capi-v1/fiesta", text: "Sticker fiesta" });
     expect((await send(luis, { sticker: "capi-v1/reir" })).status).toBe(200);
     expect((await get(`/raffles/${r.slug}/chat`)).body.messages.map((m: any) => m.sticker)).toEqual(["capi-v1/fiesta", "capi-v1/reir"]);
+    // Switched off later on: what was sent stays, in words.
+    const key = process.env.CAPIBARA_SSO_SECRET;
+    try { process.env.CAPIBARA_SSO_SECRET = ""; forgetChat(); expect((await get(`/raffles/${r.slug}/chat`)).body.messages.map((m: any) => [m.text, m.sticker])).toEqual([["Sticker fiesta", undefined], ["Sticker reir", undefined]]); } finally { process.env.CAPIBARA_SSO_SECRET = key; forgetChat(); }
     const eva = await makeUser();
     for (const sticker of ["capi-v1/fiesta", "scan-4/x", "../x", "capi-logros-1/maraton"]) expect((await send(eva, { sticker })).body.error).toBe("not_your_sticker");
     expect((await send(eva, {})).body.error).toBe("empty");
