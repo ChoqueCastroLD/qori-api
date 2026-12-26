@@ -58,6 +58,15 @@ describe.skipIf(!HAS_DB)("coming in with Capibara Traductor", () => {
     expect((await db.user.findUniqueOrThrow({ where: { id: ana.id } })).passwordHash).not.toBeNull();
   });
 
+  test("two taps on yes are one account, and an address of a company that is already here comes in", async () => {
+    const both = await Promise.all([through(person(7)), through(person(7)), through(person(7))]);
+    expect(both.every((r) => session(r).cookie.length > 20)).toBe(true);
+    expect([await db.user.count(), await db.oAuthAccount.count()]).toEqual([1, 1]);
+    const boss = await makeUser({ email: "ana@empresa.pe" }); // through Google
+    await through(person(8, { email: "ana@empresa.pe" }));
+    expect(await db.oAuthAccount.findFirstOrThrow({ where: { providerAccountId: "8" } })).toMatchObject({ userId: boss.id });
+  });
+
   test("an address nobody has proved opens nothing", async () => {
     await makeUser({ email: "lectora7@gmail.com" });
     for (const emailVerified of [false, undefined, "true"]) expect(goes(await through(person(7, { emailVerified })))).toBe("/entrar?oauth=capibara_unverified");

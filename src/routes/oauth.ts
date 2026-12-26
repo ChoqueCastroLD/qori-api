@@ -9,7 +9,8 @@ import { CAPIBARA, capibaraOn, capibaraUser, consentUrl, type CapibaraUser } fro
 import { cleanText } from "../lib/chatFilter";
 import { isAllowedEmailDomain } from "../lib/emailDomains";
 import { renewLook } from "../lib/looks";
-import { fetchWithTimeout } from "../lib/net";
+import { clientIp, fetchWithTimeout } from "../lib/net";
+import { limited, LIMITS } from "../lib/rateLimit";
 import { safeNext } from "../lib/redirect";
 import { cleanRef, resolveRef } from "../lib/referrals";
 import { COOKIE, cookieText, displayName, metaOf, openSession, withUser } from "./auth";
@@ -100,7 +101,7 @@ export const oauth = new Elysia({ name: "oauth" })
     const { next, refCode, code, state } = arrive(cookie, query);
     const no = (why: string) => back(me ? `/cuenta?tab=ajustes&capibara=${why}` : `/entrar?oauth=capibara_${why}`);
     if (!capibaraOn()) return no("unavailable");
-    if (!code) return no("failed");
+    if (!code || limited(`capibara:${clientIp(request.headers)}`, LIMITS.loginPerIp)) return no("failed");
     let who: CapibaraUser;
     try { who = await capibaraUser(code, state); } catch (e) { console.error("capibara oauth", (e as Error).message); return no("failed"); }
 
@@ -115,7 +116,7 @@ export const oauth = new Elysia({ name: "oauth" })
       // The first time an email opens an account, or gets into the one that
       // already uses it: it has to be proved theirs, and one we take.
       if (!who.verified) return no("unverified");
-      if (!isAllowedEmailDomain(who.email)) return no("email");
+      if (!isAllowedEmailDomain(who.email) && !(await db.user.count({ where: { email: who.email } }))) return no("email");
       ({ user, created } = await findOrCreate(CAPIBARA, { id: who.id, email: who.email, name: who.name, picture: who.avatarUrl }, refCode, meta));
     }
     await link(user.id, who);
@@ -154,8 +155,13 @@ async function link(userId: string, who: CapibaraUser): Promise<boolean> {
   return true;
 }
 
+interface Profile { id: string; email: string; name?: string; picture?: string | null; }
 /** The person behind an account of `provider`, by the email it has proved. */
-async function findOrCreate(provider: string, p: { id: string; email: string; name?: string; picture?: string | null }, refCode: string | null, meta: RequestMeta): Promise<{ user: User; created: boolean }> {
+async function findOrCreate(provider: string, p: Profile, refCode: string | null, meta: RequestMeta): Promise<{ user: User; created: boolean }> {
+  // Two taps on "Continue" come back twice at once: the second finds what the first one made.
+  try { return await openAccount(provider, p, refCode, meta); } catch (e: any) { if (e?.code !== "P2002") throw e; return openAccount(provider, p, refCode, meta); }
+}
+async function openAccount(provider: string, p: Profile, refCode: string | null, meta: RequestMeta): Promise<{ user: User; created: boolean }> {
   const linked = await db.oAuthAccount.findUnique({ where: keyOf(provider, p.id), include: { user: true } });
   if (linked) return { user: linked.user, created: false };
 
