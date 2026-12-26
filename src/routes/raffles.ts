@@ -5,6 +5,7 @@ import { db } from "../db";
 import { sessionFromToken, SESSION_COOKIE } from "../lib/auth";
 import { raffleCache } from "../lib/rafflesCache";
 import { suertudoSet } from "../lib/suertudo";
+import { looksOf, type Look } from "../lib/looks";
 import { isRevealing, liteRaffle, publicRaffle, PUBLIC_USER, RAFFLE_INCLUDE, type PublicRaffle } from "../lib/raffleView";
 import { ballOrder, type BingoCols } from "../lib/bingo";
 import { withUser } from "./auth";
@@ -22,7 +23,8 @@ const listAll = raffleCache(5000, async (): Promise<PublicRaffle[]> => {
     orderBy: [{ status: "asc" }, { closesAt: "asc" }, { createdAt: "desc" }],
     include: RAFFLE_INCLUDE,
   });
-  return rows.map((r) => publicRaffle(r));
+  const list = rows.map((r) => publicRaffle(r)), looks = await looksOf(list.flatMap((r) => r.winners.map((w) => w.userId)));
+  return list.map((r) => ({ ...r, winners: r.winners.map((w) => ({ ...w, look: looks.get(w.userId ?? "") })) }));
 });
 const listRaffles = () => listAll("");
 
@@ -30,11 +32,11 @@ const detail = raffleCache(1000, async (slug) => {
   const row = await db.raffle.findUnique({ where: { slug }, include: RAFFLE_INCLUDE });
   if (!row) return null;
   const r = publicRaffle(row);
-  const lucky = await suertudoSet(r.winners.map((w) => w.userId));
+  const ids = r.winners.map((w) => w.userId), [lucky, looks] = await Promise.all([suertudoSet(ids), looksOf(ids)]);
   return {
     ...r,
     show: r.kind === "SHOW" ? r.live : null, // kept for older clients
-    winners: r.winners.map((w) => ({ ...w, suertudo: !!w.userId && lucky.has(w.userId) })),
+    winners: r.winners.map((w) => ({ ...w, suertudo: !!w.userId && lucky.has(w.userId), look: looks.get(w.userId ?? "") })),
   };
 });
 
@@ -45,15 +47,15 @@ const participantsOf = raffleCache(3000, async (slug) => {
     ? await db.bingoCard.groupBy({ by: ["ownerId"], where: { raffleId: raffle.id }, _count: { _all: true } })
     : await db.ticket.groupBy({ by: ["ownerId"], where: { raffleId: raffle.id, ownerId: { not: null } }, _count: { _all: true } });
   const ids = grouped.map((g) => g.ownerId!);
-  const [users, lucky] = await Promise.all([
+  const [users, lucky, looks] = await Promise.all([
     db.user.findMany({ where: { id: { in: ids } }, select: PUBLIC_USER }),
-    suertudoSet(ids),
+    suertudoSet(ids), looksOf(ids),
   ]);
   const byId = new Map(users.map((u) => [u.id, u]));
   const hideCounts = raffle.ticketPrice > 0 && raffle.status !== "DRAWN" && raffle.status !== "DRAWING";
   const rows = grouped.map((g) => {
     const u = byId.get(g.ownerId!);
-    return { username: u?.username ?? null, nickname: u?.nickname ?? null, avatarUrl: u?.avatarUrl ?? null, tickets: g._count._all, suertudo: lucky.has(g.ownerId!) };
+    return { username: u?.username ?? null, nickname: u?.nickname ?? null, avatarUrl: u?.avatarUrl ?? null, tickets: g._count._all, suertudo: lucky.has(g.ownerId!), look: looks.get(g.ownerId!) };
   });
   const totalTickets = rows.reduce((s, r) => s + r.tickets, 0);
   const participants = hideCounts
@@ -70,12 +72,12 @@ const showOf = raffleCache(1000, async (slug) => {
     orderBy: { number: "asc" },
     select: { number: true, comment: true, createdAt: true, ownerId: true, owner: { select: { nickname: true, avatarUrl: true, username: true } } },
   });
-  const pub = publicRaffle(raffle), lucky = await suertudoSet(tickets.map((tk) => tk.ownerId));
+  const pub = publicRaffle(raffle), ids = tickets.map((tk) => tk.ownerId), [lucky, looks] = await Promise.all([suertudoSet(ids), looksOf(ids)]);
   return {
     raffle: { slug: raffle.slug, title: raffle.title, winnersCount: raffle.winnersCount, ticketPrice: raffle.ticketPrice, prizeValue: raffle.prizeValue, image: raffle.images[0] ?? null },
     show: raffle.show.stages,
     participants: tickets.map((tk) => ({
-      number: tk.number, comment: tk.comment, ownerId: tk.ownerId, suertudo: !!tk.ownerId && lucky.has(tk.ownerId),
+      number: tk.number, comment: tk.comment, ownerId: tk.ownerId, suertudo: !!tk.ownerId && lucky.has(tk.ownerId), look: looks.get(tk.ownerId ?? ""),
       nickname: tk.owner?.nickname ?? null, avatarUrl: tk.owner?.avatarUrl ?? null, username: tk.owner?.username ?? null,
       boughtAt: tk.createdAt,
     })),
@@ -179,12 +181,12 @@ export const publicRaffles = new Elysia({ name: "public-raffles" })
       select: { id: true, seq: true, cols: true, key: true, ownerId: true, owner: { select: PUBLIC_USER }, win: { select: { shareUsd: true } } },
     });
     const pub = publicRaffle(raffle);
-    const lucky = await suertudoSet(cards.map((c) => c.ownerId));
-    const players = new Map<string, { userId: string; nickname: string; avatarUrl: string | null; username: string | null; suertudo: boolean }>();
+    const ids = cards.map((c) => c.ownerId), [lucky, looks] = await Promise.all([suertudoSet(ids), looksOf(ids)]);
+    const players = new Map<string, { userId: string; nickname: string; avatarUrl: string | null; username: string | null; suertudo: boolean; look?: Look }>();
     for (const c of cards) {
       if (!players.has(c.ownerId)) players.set(c.ownerId, {
         userId: c.ownerId, nickname: c.owner.nickname ?? c.owner.username ?? "Jugador",
-        avatarUrl: c.owner.avatarUrl, username: c.owner.username, suertudo: lucky.has(c.ownerId),
+        avatarUrl: c.owner.avatarUrl, username: c.owner.username, suertudo: lucky.has(c.ownerId), look: looks.get(c.ownerId),
       });
     }
     set.headers["cache-control"] = "public, max-age=300";

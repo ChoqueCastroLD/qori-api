@@ -2,6 +2,7 @@ import { Elysia, t } from "elysia";
 import { db } from "../db";
 import { withUser } from "./auth";
 import { suertudoSet, isSuertudo } from "../lib/suertudo";
+import { looksOf } from "../lib/looks";
 import { limited, LIMITS } from "../lib/rateLimit";
 import { publishChat } from "../lib/liveRaffles";
 import { memoBy } from "../lib/memo";
@@ -45,10 +46,10 @@ async function history(slug: string, since: Date | null) {
     take: closesAt && Date.now() > closesAt.getTime() ? 500 : 100, // replays are watched with the whole conversation
     select: PUBLIC_MESSAGE,
   });
-  const lucky = await suertudoSet(messages.map((m) => m.userId));
+  const ids = messages.map((m) => m.userId), [lucky, looks] = await Promise.all([suertudoSet(ids), looksOf(ids)]);
   // Masked when it was sent, too, but some are older than today's filter and
   // replays bring them back in full view.
-  return { messages: messages.reverse().map((m) => ({ ...m, text: maskOffensive(m.text), ticketNumbers: tellNumbers(raffle, m.ticketNumbers), suertudo: !!m.userId && lucky.has(m.userId) })), closesAt };
+  return { messages: messages.reverse().map((m) => ({ ...m, text: maskOffensive(m.text), ticketNumbers: tellNumbers(raffle, m.ticketNumbers), suertudo: !!m.userId && lucky.has(m.userId), look: looks.get(m.userId ?? "") })), closesAt };
 }
 /** What everybody asks for on the way in. Forgotten on every new message, so
  * nobody comes in without the one that was sent a moment before. */
@@ -101,7 +102,8 @@ export const chat = new Elysia({ name: "chat" })
         },
         select: PUBLIC_MESSAGE,
       });
-      const message = { ...msg, ticketNumbers: tellNumbers(raffle, msg.ticketNumbers), suertudo: await isSuertudo(user.id) };
+      const [suertudo, looks] = await Promise.all([isSuertudo(user.id), looksOf([user.id])]);
+      const message = { ...msg, ticketNumbers: tellNumbers(raffle, msg.ticketNumbers), suertudo, look: looks.get(user.id) };
       forgetChat();
       publishChat(raffle.slug, message);
       return { message };

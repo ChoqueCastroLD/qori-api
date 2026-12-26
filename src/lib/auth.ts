@@ -1,4 +1,4 @@
-import type { User } from "@prisma/client";
+import type { Prisma, User } from "@prisma/client";
 import { db } from "../db";
 import { randomInt } from "./random";
 
@@ -45,6 +45,15 @@ export async function createSession(userId: string, meta: RequestMeta = {}) {
     data: { lastIp: meta.ip ?? undefined, lastSeenAt: new Date() },
   }).catch(() => {});
   return { token, expiresAt };
+}
+
+/** Somebody has just proved that an account's address is theirs, and nobody had
+ * until now: it may have been set up by someone else, waiting for them. Every
+ * way in it had goes: the password, the sessions, the linked accounts. */
+export async function claimAccount(tx: Prisma.TransactionClient, userId: string, passwordHash: string | null): Promise<void> {
+  await tx.user.update({ where: { id: userId }, data: { emailVerified: new Date(), passwordHash } });
+  await tx.session.deleteMany({ where: { userId } });
+  await tx.oAuthAccount.deleteMany({ where: { userId } });
 }
 
 /** Resolve the session for a raw cookie value, or null if invalid/expired. */

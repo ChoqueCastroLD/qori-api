@@ -2,27 +2,28 @@ import { Elysia, t } from "elysia";
 import type { User } from "@prisma/client";
 import { db } from "../db";
 import {
-  createSession, destroySession, hashPassword, sessionFromToken, sha256Hex, SESSION_COOKIE, uniqueReferralCode, verifyPassword, type RequestMeta,
+  claimAccount, createSession, destroySession, hashPassword, sessionFromToken, sha256Hex, SESSION_COOKIE, uniqueReferralCode, verifyPassword, type RequestMeta,
 } from "../lib/auth";
 import { sendEmail, verificationEmail, verificationCodeEmail, passwordResetEmail, passwordChangedEmail } from "../lib/email";
 import { makeEmailToken, verifyEmailToken, makeScopedToken, verifyScopedToken, peekTokenUserId } from "../lib/emailToken";
 import { isAllowedEmailDomain } from "../lib/emailDomains";
 import { cleanRef, resolveRef } from "../lib/referrals";
-import { clientCountry, clientIp, fetchWithTimeout } from "../lib/net";
+import { CAPIBARA } from "../lib/capibara";
+import { looksOf } from "../lib/looks";
+import { clientCountry, clientIp } from "../lib/net";
 import { limited, isLimited, resetLimit, LIMITS } from "../lib/rateLimit";
 import { randomDigits } from "../lib/random";
-import { safeNext } from "../lib/redirect";
 import { cleanText, isOffensive } from "../lib/chatFilter";
 
 const WEB_ORIGIN = process.env.WEB_ORIGIN || "http://localhost:4321";
 const isProd = process.env.NODE_ENV === "production";
 
 const codeHashFor = (code: string, email: string) => sha256Hex(`${code}:${email}`);
-const metaOf = (headers: Headers): RequestMeta => ({ userAgent: headers.get("user-agent"), ip: clientIp(headers), country: clientCountry(headers) });
-const cookieText = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+export const metaOf = (headers: Headers): RequestMeta => ({ userAgent: headers.get("user-agent"), ip: clientIp(headers), country: clientCountry(headers) });
+export const cookieText = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
 
 /** Public display name for a new account; never an insult from day one. */
-const displayName = (raw: string | null | undefined): string | null => {
+export const displayName = (raw: string | null | undefined): string | null => {
   const name = cleanText(raw ?? "").slice(0, 40);
   return name && !isOffensive(name) ? name : null;
 };
@@ -46,7 +47,12 @@ export function publicUser(u: User) {
   };
 }
 
-const COOKIE = { httpOnly: true, secure: isProd, sameSite: "lax" as const, path: "/" };
+const onlyThroughCapibara = async (userId: string): Promise<boolean> => {
+  const doors = await db.oAuthAccount.findMany({ where: { userId }, select: { provider: true } });
+  return doors.length > 0 && doors.every((d) => d.provider === CAPIBARA);
+};
+
+export const COOKIE = { httpOnly: true, secure: isProd, sameSite: "lax" as const, path: "/" };
 
 /**
  * Session plugin: resolves `user` (or null) from the session cookie. Named, so
@@ -58,7 +64,8 @@ export const withUser = new Elysia({ name: "with-user" }).derive({ as: "global" 
   return { user: session?.user ?? null, sessionId: session?.id ?? null };
 });
 
-async function openSession(cookie: any, user: User, meta: RequestMeta) {
+export async function openSession(cookie: any, user: User, meta: RequestMeta) {
+  if (!user.country && meta.country) await db.user.update({ where: { id: user.id }, data: { country: meta.country } }).catch(() => {});
   const { token, expiresAt } = await createSession(user.id, meta);
   cookie[SESSION_COOKIE].set({ value: token, ...COOKIE, expires: expiresAt });
 }
@@ -163,10 +170,9 @@ export const auth = new Elysia({ name: "auth" })
       set.status = 401;
       // Three out of four accounts were created with Google and have no
       // password: tell them which door is theirs instead of "wrong password".
-      return { error: user && !user.passwordHash ? "use_google" : "invalid_credentials" };
+      return { error: !user || user.passwordHash ? "invalid_credentials" : await onlyThroughCapibara(user.id) ? "use_capibara" : "use_google" };
     }
     resetLimit(pair);
-    if (!user.country && meta.country) await db.user.update({ where: { id: user.id }, data: { country: meta.country } }).catch(() => {});
     await openSession(cookie, user, meta);
     return { user: publicUser(user) };
   }, { body: t.Object({ email: t.String({ format: "email", maxLength: 200 }), password: t.String({ maxLength: 200 }) }) })
@@ -193,12 +199,13 @@ export const auth = new Elysia({ name: "auth" })
     const user = candidateId ? await db.user.findUnique({ where: { id: candidateId } }) : null;
     const userId = user ? await verifyScopedToken(body.token, "pwreset", await sha256Hex(user.passwordHash ?? "none")) : null;
     if (!user || !userId) { set.status = 422; return { error: "invalid_token" }; }
-    await db.user.update({
-      where: { id: userId },
-      // The link reached their inbox, which proves the address is theirs.
-      data: { passwordHash: await hashPassword(body.password), emailVerified: user.emailVerified ?? new Date() },
-    });
-    await db.session.deleteMany({ where: { userId } });
+    const passwordHash = await hashPassword(body.password);
+    // The link reached their inbox, which proves the address is theirs.
+    if (!user.emailVerified) await db.$transaction((tx) => claimAccount(tx, userId, passwordHash));
+    else {
+      await db.user.update({ where: { id: userId }, data: { passwordHash } });
+      await db.session.deleteMany({ where: { userId } });
+    }
     void sendEmail({ to: user.email, ...passwordChangedEmail() });
     return { ok: true };
   }, { body: t.Object({ token: t.String({ maxLength: 300 }), password: t.String({ minLength: 8, maxLength: 200 }) }) })
@@ -234,106 +241,12 @@ export const auth = new Elysia({ name: "auth" })
     // A prize only counts once everybody has seen it come out: this number is on
     // every page, and it must not tell the winner before the show does.
     const shown = { lte: new Date() };
-    const [tickets, cards, wins, bingoWins] = await Promise.all([
+    const [tickets, cards, wins, bingoWins, looks] = await Promise.all([
       db.ticket.count({ where: { ownerId: user.id } }),
       db.bingoCard.count({ where: { ownerId: user.id } }),
       db.winner.count({ where: { userId: user.id, prizeStatus: "PENDING", raffle: { legacy: false, OR: [{ show: null }, { show: { endsAt: null } }, { show: { endsAt: shown } }] } } }),
       db.bingoWin.count({ where: { userId: user.id, prizeStatus: "PENDING", raffle: { bingoGame: { endsAt: shown } } } }),
+      looksOf([user.id]),
     ]);
-    return { user: { ...publicUser(user), ticketCount: tickets + cards, unclaimedPrizes: wins + bingoWins } };
-  })
-
-  // --- Google OAuth: start ---
-  .get("/auth/google", ({ cookie, set, query }) => {
-    const clientId = process.env.GOOGLE_CLIENT_ID, redirectUri = process.env.GOOGLE_REDIRECT_URI;
-    set.status = 302;
-    if (!clientId || !redirectUri) { set.headers.location = `${WEB_ORIGIN}/entrar?oauth=unavailable`; return; }
-    const short = { ...COOKIE, maxAge: 600 };
-    // Where to land afterwards, and who invited this person. The site also keeps
-    // the invite in a cookie, which is the fallback when the link lost it: most
-    // people sign up with Google, so this is where referrals are won or lost.
-    const next = safeNext(query.next), ref = cleanRef(query.ref) ?? cleanRef(cookieText(cookie["qori_ref"]?.value));
-    if (next) cookie["qori_oauth_next"].set({ value: next, ...short }); else cookie["qori_oauth_next"].remove();
-    if (ref) cookie["qori_oauth_ref"].set({ value: ref, ...short }); else cookie["qori_oauth_ref"].remove();
-    const state = crypto.randomUUID();
-    cookie["qori_oauth_state"].set({ value: state, ...short });
-    const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
-    url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, response_type: "code", scope: "openid email profile", state, prompt: "select_account" }).toString();
-    set.headers.location = url.toString();
-  }, { query: t.Object({ ref: t.Optional(t.String()), next: t.Optional(t.String()) }) })
-
-  // --- Google OAuth: callback ---
-  .get("/auth/google/callback", async ({ query, cookie, set, request }) => {
-    const back = (path: string) => { set.status = 302; set.headers.location = `${WEB_ORIGIN}${path}`; };
-    const clientId = process.env.GOOGLE_CLIENT_ID, clientSecret = process.env.GOOGLE_CLIENT_SECRET, redirectUri = process.env.GOOGLE_REDIRECT_URI;
-    if (!clientId || !clientSecret || !redirectUri) return back("/entrar?oauth=unavailable");
-    const next = safeNext(cookieText(cookie["qori_oauth_next"]?.value)) ?? "/";
-    const refCode = cleanRef(cookieText(cookie["qori_oauth_ref"]?.value));
-    const state = cookieText(cookie["qori_oauth_state"]?.value);
-    for (const c of ["qori_oauth_state", "qori_oauth_ref", "qori_oauth_next"]) cookie[c].remove();
-    // The buyer pressed "cancel", took too long, or the state doesn't match.
-    if (!query.code || !query.state || !state || query.state !== state) return back(`/entrar?oauth=${query.error === "access_denied" ? "cancelled" : "failed"}`);
-
-    let profile: { id: string; email: string; name?: string; picture?: string; verified_email?: boolean };
-    try {
-      const tokenRes = await fetchWithTimeout("https://oauth2.googleapis.com/token", {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ code: query.code, client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri, grant_type: "authorization_code" }),
-      });
-      if (!tokenRes.ok) throw new Error(`token ${tokenRes.status}`);
-      const { access_token } = (await tokenRes.json()) as { access_token: string };
-      const infoRes = await fetchWithTimeout("https://www.googleapis.com/oauth2/v2/userinfo", { headers: { authorization: `Bearer ${access_token}` } });
-      if (!infoRes.ok) throw new Error(`userinfo ${infoRes.status}`);
-      profile = await infoRes.json() as typeof profile;
-    } catch (e) {
-      console.error("google oauth", (e as Error).message);
-      return back("/entrar?oauth=failed");
-    }
-    // Accounts are linked by email, so an address Google hasn't verified must
-    // never open an existing account that uses it.
-    if (!profile.id || !profile.email || profile.verified_email !== true) return back("/entrar?oauth=unverified");
-
-    const meta = metaOf(request.headers);
-    const { user, created } = await findOrCreateGoogleUser(profile, refCode, meta);
-    if (!user.country && meta.country) await db.user.update({ where: { id: user.id }, data: { country: meta.country } }).catch(() => {});
-    await openSession(cookie, user, meta);
-    return back(created && next === "/" ? "/sorteos?bienvenida=1" : next);
-  }, { query: t.Object({ code: t.Optional(t.String()), state: t.Optional(t.String()), error: t.Optional(t.String()) }, { additionalProperties: true }) });
-
-async function findOrCreateGoogleUser(
-  profile: { id: string; email: string; name?: string; picture?: string }, refCode: string | null, meta: RequestMeta,
-): Promise<{ user: User; created: boolean }> {
-  const key = { provider_providerAccountId: { provider: "google", providerAccountId: profile.id } };
-  const linked = await db.oAuthAccount.findUnique({ where: key, include: { user: true } });
-  if (linked) return { user: linked.user, created: false };
-
-  const email = profile.email.trim().toLowerCase();
-  const attribution = await resolveRef(refCode);
-  const referralCode = await uniqueReferralCode();
-  return db.$transaction(async (tx) => {
-    const existing = await tx.user.findUnique({ where: { email } });
-    const user = existing ?? await tx.user.create({
-      data: {
-        email,
-        emailVerified: new Date(),
-        name: profile.name ? cleanText(profile.name) : null,
-        nickname: displayName(profile.name),
-        avatarUrl: profile.picture,
-        country: meta.country,
-        referralCode,
-        ...attribution,
-        refCode,
-        signupIp: meta.ip,
-      },
-    });
-    if (existing && !existing.emailVerified) {
-      // Nobody proved they own this address until now. Drop whatever password
-      // and sessions it had, in case someone else set the account up as a trap.
-      await tx.user.update({ where: { id: existing.id }, data: { emailVerified: new Date(), passwordHash: null } });
-      await tx.session.deleteMany({ where: { userId: existing.id } });
-    }
-    await tx.oAuthAccount.create({ data: { provider: "google", providerAccountId: profile.id, userId: user.id } });
-    return { user, created: !existing };
+    return { user: { ...publicUser(user), ticketCount: tickets + cards, unclaimedPrizes: wins + bingoWins, look: looks.get(user.id) } };
   });
-}

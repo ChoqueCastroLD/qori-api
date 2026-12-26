@@ -33,6 +33,8 @@ bun run typecheck
 | `src/lib/rafflesCache.ts` | Lo público se calcula una vez para todos: cuando empieza un sorteo, cientos piden lo mismo en el mismo segundo. |
 | `src/lib/liveRaffles.ts` | Tiempo real por WebSocket: ventas, chat, reacciones, cuánta gente mira. |
 | `src/lib/guess.ts` | "¿Qué letra sale?", el juego entre bola y bola del bingo. Vive en memoria: no cuesta, no da premio y no toca el sorteo. |
+| `src/routes/oauth.ts`, `src/lib/capibara.ts` | Entrar con Google o con Capibara Traductor, y vincular esa cuenta a una de aquí. Solo un correo comprobado abre o une una cuenta. |
+| `src/lib/looks.ts` | Cómo eligió verse cada suscriptor de Capibara (plan, marco, letra, efecto, escena). Guardamos una copia y la renovamos por detrás: ninguna página espera a Capibara. |
 | `src/lib/wallet.ts` | Todo movimiento de lingotes pasa por aquí y queda en el libro. |
 | `src/routes/admin/` | El panel. Cada acción sensible queda en `AdminLog`. |
 

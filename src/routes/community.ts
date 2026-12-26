@@ -2,6 +2,7 @@
 import { Elysia, t } from "elysia";
 import { db } from "../db";
 import { suertudoSet } from "../lib/suertudo";
+import { looksOf } from "../lib/looks";
 import { getRates } from "../lib/fx";
 import { clientCountry, clientIp } from "../lib/net";
 import { limited, LIMITS } from "../lib/rateLimit";
@@ -15,9 +16,10 @@ const topSuertudos = memo(60_000, async () => {
   const paid = await db.topUp.findMany({ where: { status: "PAID" }, distinct: ["userId"], select: { userId: true } });
   const top = await db.user.findMany({
     where: { id: { in: paid.map((p) => p.userId) } }, orderBy: { balance: "desc" }, take: 10,
-    select: { username: true, nickname: true, avatarUrl: true, balance: true },
+    select: { id: true, username: true, nickname: true, avatarUrl: true, balance: true },
   });
-  return { suertudos: top.map((u, i) => ({ rank: i + 1, username: u.username, nickname: u.nickname, avatarUrl: u.avatarUrl, lingotes: u.balance })) };
+  const looks = await looksOf(top.map((u) => u.id));
+  return { suertudos: top.map((u, i) => ({ rank: i + 1, username: u.username, nickname: u.nickname, avatarUrl: u.avatarUrl, lingotes: u.balance, look: looks.get(u.id) })) };
 });
 
 // Users and brands ranked by valid referrals (people who actually paid), with

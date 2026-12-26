@@ -4,6 +4,7 @@ import { Elysia } from "elysia";
 import { cors } from "@elysiajs/cors";
 import { db } from "./db";
 import { auth } from "./routes/auth";
+import { oauth } from "./routes/oauth";
 import { me } from "./routes/me";
 import { buy } from "./routes/buy";
 import { topups } from "./routes/topups";
@@ -51,6 +52,7 @@ export const app = new Elysia({ prefix: "/api" })
   .use(publicRaffles)
   .use(publicChat)
   .use(auth)
+  .use(oauth)
   .use(me)
   .use(buy)
   .use(topups)

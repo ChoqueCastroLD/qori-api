@@ -9,6 +9,7 @@
 import type { BingoGame, Raffle } from "@prisma/client";
 import { db } from "../db";
 import { suertudoSet } from "./suertudo";
+import { looksOf, type Look } from "./looks";
 import { colsToCard, letterOf, type BingoCard, type BingoCols, type Column } from "./bingo";
 import { bingoInterval } from "./draw";
 
@@ -16,7 +17,7 @@ export interface CardRow { id: string; seq: number; ownerId: string; cols: Bingo
 interface Owner { id: string; nickname: string | null; username: string | null; avatarUrl: string | null; }
 export interface PublicBingoWinner {
   userId: string | null; nickname: string; username: string | null; avatarUrl: string | null;
-  shareUsd: number; cards: number; message: string | null;
+  shareUsd: number; cards: number; message: string | null; look?: Look;
   /** The card that won. */
   card: ({ seq: number } & BingoCard) | null;
 }
@@ -29,6 +30,7 @@ interface Snapshot {
   cards: CardRow[];
   owners: Map<string, Owner>;
   lucky: Set<string>;
+  looks: Map<string, Look>;
   cardsPerNumber: Record<number, number>;
   winners: PublicBingoWinner[];
   /** Ball at which each number comes out (index in the order), or -1. */
@@ -37,7 +39,7 @@ interface Snapshot {
 }
 
 export interface PublicProgress {
-  participants: { userId: string; nickname: string; username: string | null; avatarUrl: string | null; suertudo: boolean; bestLetters: Column[]; marks: number; cards: number }[];
+  participants: { userId: string; nickname: string; username: string | null; avatarUrl: string | null; suertudo: boolean; look?: Look; bestLetters: Column[]; marks: number; cards: number }[];
   lettersDone: Record<Column, number>;
 }
 
@@ -64,9 +66,10 @@ async function load(slug: string): Promise<Snapshot | null> {
   });
   const cards = rows.map((c) => ({ ...c, cols: c.cols as unknown as BingoCols }));
   const ids = [...new Set(cards.map((c) => c.ownerId))];
-  const [users, lucky, wins] = await Promise.all([
+  const [users, lucky, looks, wins] = await Promise.all([
     db.user.findMany({ where: { id: { in: ids } }, select: { id: true, nickname: true, username: true, avatarUrl: true } }),
     suertudoSet(ids),
+    looksOf(ids),
     raffle.status === "DRAWN"
       ? db.bingoWin.findMany({
           where: { raffleId: raffle.id }, orderBy: { position: "asc" },
@@ -99,8 +102,9 @@ async function load(slug: string): Promise<Snapshot | null> {
     cards,
     owners: new Map(users.map((u) => [u.id, u])),
     lucky,
+    looks,
     cardsPerNumber: countPerNumber(cards),
-    winners: [...grouped.values()].map(({ cents, ...w }) => ({ ...w, shareUsd: cents / 100 })),
+    winners: [...grouped.values()].map(({ cents, ...w }) => ({ ...w, shareUsd: cents / 100, look: looks.get(w.userId ?? "") })),
     drawIndex,
     states: new Map(),
   };
@@ -171,7 +175,7 @@ export function progressAt(snap: Snapshot, revealed: number): PublicProgress {
     const o = snap.owners.get(id);
     return {
       userId: id, nickname: o?.nickname ?? o?.username ?? "Jugador", username: o?.username ?? null, avatarUrl: o?.avatarUrl ?? null,
-      suertudo: snap.lucky.has(id), bestLetters: b.letters, marks: b.marks, cards: b.cards,
+      suertudo: snap.lucky.has(id), look: snap.looks.get(id), bestLetters: b.letters, marks: b.marks, cards: b.cards,
     };
   }).sort((a, b) => b.marks - a.marks);
   const state = { participants, lettersDone };

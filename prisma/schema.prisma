@@ -140,10 +140,16 @@ model Activity {
 
 model OAuthAccount {
   id                String @id @default(cuid())
-  provider          String // e.g. "google"
+  provider          String // "google" | "capibara"
   providerAccountId String
   user              User   @relation(fields: [userId], references: [id], onDelete: Cascade)
   userId            String
+
+  // Capibara Traductor only: their name there, and how they chose to be seen
+  // (lib/looks.ts). A copy, renewed now and then.
+  handle String?
+  look   Json?
+  lookAt DateTime?
 
   createdAt DateTime @default(now())
 

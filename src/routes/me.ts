@@ -7,6 +7,7 @@ import { logActivity } from "../lib/activity";
 import { limited, LIMITS } from "../lib/rateLimit";
 import { cleanText, isOffensive } from "../lib/chatFilter";
 import { isRevealing } from "../lib/raffleView";
+import { looksOf } from "../lib/looks";
 
 // Handles that collide with routes/brand and can't be taken as usernames.
 const RESERVED_USERNAMES = new Set([
@@ -124,7 +125,7 @@ export const me = new Elysia({ name: "me" })
   .get("/u/:username", async ({ params, set }) => {
     const u = await db.user.findUnique({ where: { username: params.username.toLowerCase() } });
     if (!u) { set.status = 404; return { error: "not_found" }; }
-    const [tickets, cards, wins, bingoWins, orders, activities, paid] = await Promise.all([
+    const [tickets, cards, wins, bingoWins, orders, activities, paid, looks] = await Promise.all([
       db.ticket.count({ where: { ownerId: u.id, NOT: { raffle: SECRET } } }),
       db.bingoCard.count({ where: { ownerId: u.id, NOT: { raffle: SECRET } } }),
       db.winner.findMany({ where: { userId: u.id }, include: { raffle: { select: RAFFLE_CARD } } }),
@@ -132,6 +133,7 @@ export const me = new Elysia({ name: "me" })
       db.order.findMany({ where: { userId: u.id, status: "CONFIRMED" }, include: { raffle: { select: { slug: true, title: true, images: true, kind: true, status: true, ticketPrice: true } } }, orderBy: { createdAt: "desc" }, take: 60 }),
       db.activity.findMany({ where: { userId: u.id }, orderBy: { createdAt: "desc" }, take: 40 }),
       db.topUp.count({ where: { userId: u.id, status: "PAID" } }),
+      looksOf([u.id]),
     ]);
     const told = [...wins, ...bingoWins].filter((w) => !isRevealing(w.raffle));
     const secret = (r: { status: string; ticketPrice: number }) => r.ticketPrice > 0 && (r.status === "OPEN" || r.status === "CLOSED");
@@ -144,7 +146,7 @@ export const me = new Elysia({ name: "me" })
     return {
       profile: {
         username: u.username, nickname: u.nickname, avatarUrl: u.avatarUrl, country: u.country, createdAt: u.createdAt,
-        ticketsTotal: tickets + cards, winsCount: told.length, suertudo: paid > 0,
+        ticketsTotal: tickets + cards, winsCount: told.length, suertudo: paid > 0, look: looks.get(u.id),
       },
       feed,
     };

@@ -13,6 +13,9 @@ export const paypalOrders = new Map<string, { topupId: string; value: string; ap
 /** What the email provider does with the next requests: accept them, or time out after accepting. */
 export const provider = { emailFails: 0, seenKeys: [] as (string | null)[] };
 
+/** Capibara Traductor: who each code belongs to, how each account looks, and what it was asked. */
+export const capibara = { codes: new Map<string, { redirect: string; user: object }>(), looks: {} as Record<string, object>, asked: [] as { path: string; body: any }[], down: false };
+
 const hex = (b: ArrayBuffer) => Buffer.from(b).toString("hex");
 const servers = Bun.serve({
   port: 0,
@@ -31,6 +34,17 @@ const servers = Bun.serve({
     if (round) {
       const signature = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`round-${round}`)));
       return Response.json({ round: Number(round), signature, randomness: hex(await crypto.subtle.digest("SHA-256", Buffer.from(signature, "hex"))) });
+    }
+    // --- Capibara Traductor (its routes/sso)
+    if (pathname.startsWith("/api/sso/")) {
+      const path = pathname.slice(9), body = await req.json() as any, no = (message: string) => Response.json({ status: false, message });
+      capibara.asked.push({ path, body });
+      if (capibara.down) return new Response("bad gateway", { status: 502 });
+      if (req.headers.get("x-sso-secret") !== "capi-secret") return no("invalid_client");
+      if (path === "cuentas") return Response.json({ status: true, data: { cuentas: Object.fromEntries(body.ids.flatMap((id: number) => (capibara.looks[id] ? [[id, capibara.looks[id]]] : []))) } });
+      const entry = capibara.codes.get(body.code);
+      capibara.codes.delete(body.code); // one try
+      return !entry ? no("invalid_code") : entry.redirect !== body.redirect ? no("redirect_mismatch") : Response.json({ status: true, data: { user: entry.user, client: "qori" } });
     }
     // --- PayPal
     if (pathname === "/v1/oauth2/token") return Response.json({ access_token: "t", expires_in: 3600 });
@@ -64,5 +78,6 @@ Object.assign(process.env, {
   WEB_ORIGIN: "https://qori.test", ADMIN_TOKEN: "test-admin-token-0123456789", EMAIL_SECRET: "test-secret",
   RESEND_API_KEY: "test", RESEND_URL: base, DRAND_URLS: base, PAYPAL_BASE: base, PAYPAL_CLIENT_ID: "c", PAYPAL_SECRET: "s",
   NOWPAYMENTS_API_KEY: "", GOOGLE_CLIENT_ID: "g", GOOGLE_CLIENT_SECRET: "g", GOOGLE_REDIRECT_URI: "https://qori.test/api/auth/google/callback",
+  CAPIBARA_URL: base, CAPIBARA_SSO_SECRET: "capi-secret",
   DISABLE_SCHEDULER: "1",
 });

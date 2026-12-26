@@ -6,7 +6,7 @@ import { createCommitment } from "../src/fair";
 import { clearLimits } from "../src/lib/rateLimit";
 import { bustRafflesCache } from "../src/lib/rafflesCache";
 import { roundAt } from "../src/lib/drand";
-import { mailbox, paypalOrders } from "./setup";
+import { capibara, mailbox, paypalOrders } from "./setup";
 import type { Prisma } from "@prisma/client";
 
 export const HAS_DB = !!process.env.TEST_DATABASE_URL;
@@ -21,6 +21,7 @@ export async function resetDb() {
     ...rows.map((r) => db.$executeRawUnsafe(`DELETE FROM "${r.t}"`)),
   ]);
   clearLimits(); bustRafflesCache(); mailbox.length = 0; paypalOrders.clear();
+  Object.assign(capibara, { codes: new Map(), looks: {}, asked: [], down: false });
 }
 
 let n = 0;
@@ -71,4 +72,4 @@ export async function ledgerIsSound() {
   return bad.length === 0;
 }
 
-export { app, db, mailbox, paypalOrders };
+export { app, capibara, db, mailbox, paypalOrders };

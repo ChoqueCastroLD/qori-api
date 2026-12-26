@@ -6,6 +6,7 @@
 // the seed that would let someone compute them are published.
 import type { Prisma } from "@prisma/client";
 import { timeOfRound } from "./drand";
+import type { Look } from "./looks";
 
 const FALLBACK_SHOW_MS = 8 * 60_000; // shows drawn before endsAt was stored
 
@@ -55,6 +56,7 @@ export interface PublicWinner {
   shareUsd?: number;
   cards?: number;
   suertudo?: boolean;
+  look?: Look;
 }
 
 /** Winners of either kind, in one shape. A player who won a bingo with several
