@@ -3,6 +3,8 @@ import { db } from "../db";
 import { withUser } from "./auth";
 import { suertudoSet, isSuertudo } from "../lib/suertudo";
 import { looksOf } from "../lib/looks";
+import { capibaraOn } from "../lib/capibara";
+import { ownSticker, stickersOf } from "../lib/stickers";
 import { limited, LIMITS } from "../lib/rateLimit";
 import { publishChat } from "../lib/liveRaffles";
 import { memoBy } from "../lib/memo";
@@ -34,7 +36,7 @@ function chatClosesAt(r: ChatRaffle): Date | null {
 const tellNumbers = (r: { status: string; ticketPrice: number }, numbers: number[]): number[] =>
   r.ticketPrice > 0 && (r.status === "OPEN" || r.status === "CLOSED") && numbers.length ? [0] : numbers;
 
-const PUBLIC_MESSAGE = { id: true, userId: true, nickname: true, avatarUrl: true, text: true, ticketNumbers: true, createdAt: true } as const;
+const PUBLIC_MESSAGE = { id: true, userId: true, nickname: true, avatarUrl: true, text: true, sticker: true, ticketNumbers: true, createdAt: true } as const;
 
 async function history(slug: string, since: Date | null) {
   const raffle = await db.raffle.findUnique({ where: { slug }, select: CHAT_RAFFLE });
@@ -83,9 +85,11 @@ export const chat = new Elysia({ name: "chat" })
       if (!raffle || raffle.status === "DRAFT") { set.status = 404; return { error: "not_found" }; }
       const closesAt = chatClosesAt(raffle);
       if (closesAt && Date.now() > closesAt.getTime()) { set.status = 403; return { error: "chat_closed" }; }
-      const text = cleanText(body.text).slice(0, 300);
+      const sticker = body.sticker ? await ownSticker(user.id, body.sticker).catch(() => null) : null;
+      if (body.sticker && !sticker) { set.status = 403; return { error: "not_your_sticker" }; }
+      const text = sticker?.name ?? cleanText(body.text ?? "").slice(0, 300);
       if (!text) { set.status = 422; return { error: "empty" }; }
-      if (user.role !== "ADMIN" && hasForeignLink(text)) { set.status = 422; return { error: "no_links" }; }
+      if (!sticker && user.role !== "ADMIN" && hasForeignLink(text)) { set.status = 422; return { error: "no_links" }; }
       if (limited(`chat:${user.id}`, CHAT_GAP) || limited(`chatm:${user.id}`, LIMITS.chatPerUser)) { set.status = 429; return { error: "too_fast" }; }
       // Snapshot of the sender's tickets, for the alive/out badge in the show.
       const mine = raffle.kind === "SHOW"
@@ -98,6 +102,7 @@ export const chat = new Elysia({ name: "chat" })
           nickname: cleanText(user.nickname || user.name || "") || "Anónimo",
           avatarUrl: user.avatarUrl,
           text: maskOffensive(text),
+          sticker: sticker?.id,
           ticketNumbers: mine.map((x) => x.number),
         },
         select: PUBLIC_MESSAGE,
@@ -108,5 +113,11 @@ export const chat = new Elysia({ name: "chat" })
       publishChat(raffle.slug, message);
       return { message };
     },
-    { body: t.Object({ text: t.String({ minLength: 1, maxLength: 600 }) }) },
-  );
+    { body: t.Object({ text: t.Optional(t.String({ minLength: 1, maxLength: 600 })), sticker: t.Optional(t.String({ maxLength: 90 })) }) },
+  )
+  // The stickers there are and which ones are theirs, for the picker.
+  .get("/me/stickers", async ({ user, set }) => {
+    if (!user) { set.status = 401; return { error: "unauthenticated" }; }
+    set.headers["cache-control"] = "no-store";
+    try { return { on: capibaraOn(), ...(await stickersOf(user.id)) }; } catch { set.status = 503; return { error: "unavailable" }; }
+  });

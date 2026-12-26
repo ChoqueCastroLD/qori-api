@@ -42,6 +42,12 @@ const landing = (created: boolean, next: string | null): string => (created && (
 export const oauth = new Elysia({ name: "oauth" })
   .use(withUser)
 
+  // Which of these doors are open, so the site only shows the ones that lead somewhere.
+  .get("/auth/doors", ({ set }) => {
+    set.headers["cache-control"] = "public, max-age=60";
+    return { google: !!process.env.GOOGLE_CLIENT_ID && !!process.env.GOOGLE_REDIRECT_URI, capibara: capibaraOn() };
+  })
+
   // --- Google ---
   .get("/auth/google", ({ cookie, set, query }) => {
     const clientId = process.env.GOOGLE_CLIENT_ID, redirectUri = process.env.GOOGLE_REDIRECT_URI;

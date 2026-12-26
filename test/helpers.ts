@@ -5,6 +5,7 @@ import { applyLedgerStandalone } from "../src/lib/wallet";
 import { createCommitment } from "../src/fair";
 import { clearLimits } from "../src/lib/rateLimit";
 import { bustRafflesCache } from "../src/lib/rafflesCache";
+import { forgetStickers } from "../src/lib/stickers";
 import { roundAt } from "../src/lib/drand";
 import { capibara, mailbox, paypalOrders } from "./setup";
 import type { Prisma } from "@prisma/client";
@@ -20,7 +21,7 @@ export async function resetDb() {
     db.$executeRawUnsafe("SET LOCAL session_replication_role = replica"),
     ...rows.map((r) => db.$executeRawUnsafe(`DELETE FROM "${r.t}"`)),
   ]);
-  clearLimits(); bustRafflesCache(); mailbox.length = 0; paypalOrders.clear();
+  clearLimits(); bustRafflesCache(); forgetStickers(); mailbox.length = 0; paypalOrders.clear();
   Object.assign(capibara, { codes: new Map(), looks: {}, asked: [], down: false });
 }
 

@@ -576,6 +576,8 @@ model ChatMessage {
   nickname  String
   avatarUrl String?
   text      String   @db.Text
+  // A sticker of CapiChan instead of words ("capi-v1/reir"); the text is then its name.
+  sticker       String?
   // The sender's ticket numbers in this raffle at send time (for the live/dead
   // badge shown next to their messages during the show).
   ticketNumbers Int[]  @default([])

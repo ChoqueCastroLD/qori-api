@@ -196,7 +196,7 @@ export const publicRaffles = new Elysia({ name: "public-raffles" })
       balls: ballOrder(raffle.drawDigest),
       players: [...players.values()],
       cards: cards.map((c) => ({ seq: c.seq, key: c.key, ownerId: c.ownerId, cols: c.cols as unknown as BingoCols, won: !!c.win })),
-      winners: pub.winners,
+      winners: pub.winners.map((w) => ({ ...w, look: looks.get(w.userId ?? "") })),
     };
   }, { params: t.Object({ slug: t.String() }) });
 

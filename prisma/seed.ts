@@ -42,6 +42,9 @@ const people = await Promise.all(NAMES.map((n, i) => person(`p${i}@gmail.com`, n
 for (const [i, u] of [admin, demo, ...people].entries()) await applyLedgerStandalone({ userId: u.id, amount: 150 + randomInt(300), type: "ADJUSTMENT", memo: "Saldo inicial de prueba" }).then(() => i);
 for (const u of [demo, ...people.slice(0, 12)]) await db.topUp.create({ data: { userId: u.id, amountUsd: 1000, lingotes: 100, method: "PAYPAL", status: "PAID", confirmedAt: new Date(), grossAmount: 1000, feeAmount: 85, netAmount: 915, chargeCurrency: "USD", providerRef: "DEVORDER" } });
 
+// Some of them come from Capibara Traductor, and so does the demo account. (How each looks there: its stand-in in the local tests.)
+await db.oAuthAccount.createMany({ data: [demo, ...people.slice(0, 24)].map((u, i) => ({ provider: "capibara", providerAccountId: String(100 + i), userId: u.id, handle: `lector-${i}` })) });
+
 let img = 0;
 async function raffle(slug: string, title: string, over: any = {}) {
   const { serverSeed, commitment } = await createCommitment();

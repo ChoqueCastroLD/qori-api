@@ -42,6 +42,13 @@ const servers = Bun.serve({
       if (capibara.down) return new Response("bad gateway", { status: 502 });
       if (req.headers.get("x-sso-secret") !== "capi-secret") return no("invalid_client");
       if (path === "cuentas") return Response.json({ status: true, data: { cuentas: Object.fromEntries(body.ids.flatMap((id: number) => (capibara.looks[id] ? [[id, capibara.looks[id]]] : []))) } });
+      if (path === "stickers") {
+        const has = (capibara.looks[body.id] as any)?.nivel, s = (folder: string, id: string, mio: boolean, more = {}) => ({ id, url: `https://r2.capibaratraductor.com/stickers/${folder}/${id}.webp`, nombre: `Sticker ${id}`, mio, ...more });
+        return Response.json({ status: true, data: { grupos: [
+          { id: "siempre", como: "libre", nombre: "Para todos", stickers: [s("capi-v1", "reir", true)] }, { id: "plan", como: "plan", nombre: "Con tu plan", stickers: [s("capi-v1", "fiesta", !!has)] },
+          { id: "leer", como: "logro", nombre: "Por leer", stickers: [s("capi-logros-1", "maraton", false, { que: "Lee 100 capítulos", lleva: 12, meta: 100 })] }, { id: "scan-4", como: "scan", nombre: "Totoro", stickers: [s("scan-4", "x", true)] },
+          { id: "raro", como: "libre", nombre: "Raro", stickers: [{ id: "x", url: "https://evil.test/x.webp", nombre: "x", mio: true }] }] } });
+      }
       const entry = capibara.codes.get(body.code);
       capibara.codes.delete(body.code); // one try
       return !entry ? no("invalid_code") : entry.redirect !== body.redirect ? no("redirect_mismatch") : Response.json({ status: true, data: { user: entry.user, client: "qori" } });

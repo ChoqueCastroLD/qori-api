@@ -65,6 +65,17 @@ describe.skipIf(!HAS_DB)("coming in with Capibara Traductor", () => {
     expect([await db.user.count(), await db.oAuthAccount.count()]).toEqual([1, 0]);
   });
 
+  test("the door is only shown when it leads somewhere", async () => {
+    const key = process.env.CAPIBARA_SSO_SECRET;
+    expect((await get("/auth/doors")).body).toEqual({ google: true, capibara: true });
+    try {
+      process.env.CAPIBARA_SSO_SECRET = "";
+      expect((await get("/auth/doors")).body.capibara).toBe(false);
+      expect(goes(await get("/auth/capibara"))).toBe("/entrar?oauth=capibara_unavailable");
+      expect((await get("/me/capibara", { as: await makeUser() })).body).toEqual({ on: false, linked: null });
+    } finally { process.env.CAPIBARA_SSO_SECRET = key; }
+  });
+
   test("only whoever left from here can come back, once", async () => {
     const out = await get("/auth/capibara"), redirect = new URL(out.headers.get("location")!).searchParams.get("redirect")!, q = new URL(redirect).search;
     expect(out.headers.get("location")).toContain("/sso/authorize?redirect=https%3A%2F%2Fqori.test%2Fapi%2Fauth%2Fcapibara%2Fcallback%3Fstate%3D");
@@ -127,6 +138,23 @@ describe.skipIf(!HAS_DB)("coming in with Capibara Traductor", () => {
     const profile = await get("/u/lectora");
     expect(profile.body.profile.look.font).toBe("gotica");
     expect(JSON.stringify([list, chat, profile.body])).not.toContain("lectora-7");
+  });
+
+  test("stickers: everybody has some, a plan brings more, and only your own can be sent", async () => {
+    capibara.looks[7] = ULTRA;
+    const ana = session(await through(person(7))), luis = await makeUser(), r = await makeRaffle(), send = (as: { cookie: string }, body: object) => post(`/raffles/${r.slug}/chat`, body, { as });
+    const hers = (await get("/me/stickers", { as: ana })).body, his = (await get("/me/stickers", { as: luis })).body;
+    expect([hers.on, hers.linked, his.linked]).toEqual([true, true, false]);
+    expect(hers.groups.map((g: any) => [g.id, g.stickers.map((s: any) => [s.id, s.mine])])).toEqual([["siempre", [["capi-v1/reir", true]]], ["plan", [["capi-v1/fiesta", true]]], ["leer", [["capi-logros-1/maraton", false]]]]); // no scan's, nothing from elsewhere
+    expect(his.groups[1].stickers[0].mine).toBe(false);
+    expect(hers.groups[2].stickers[0]).toMatchObject({ what: "Lee 100 capítulos", done: 12, goal: 100 });
+    expect((await send(ana, { sticker: "capi-v1/fiesta" })).body.message).toMatchObject({ sticker: "capi-v1/fiesta", text: "Sticker fiesta" });
+    expect((await send(luis, { sticker: "capi-v1/reir" })).status).toBe(200);
+    expect((await get(`/raffles/${r.slug}/chat`)).body.messages.map((m: any) => m.sticker)).toEqual(["capi-v1/fiesta", "capi-v1/reir"]);
+    const eva = await makeUser();
+    for (const sticker of ["capi-v1/fiesta", "scan-4/x", "../x", "capi-logros-1/maraton"]) expect((await send(eva, { sticker })).body.error).toBe("not_your_sticker");
+    expect((await send(eva, {})).body.error).toBe("empty");
+    expect((await send(eva, { text: "hola" })).body.message.sticker).toBeNull();
   });
 
   test("a new style arrives by itself, and Capibara being down changes nothing", async () => {
